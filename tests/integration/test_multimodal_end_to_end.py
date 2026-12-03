@@ -755,7 +755,8 @@ def _sole_image_part(parts: object) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_event_refs_and_memory_refs_are_independent(runtime_with_two_blob_stores) -> None:
+@pytest.mark.parametrize("unattended", [False, True])
+async def test_event_refs_and_memory_refs_are_independent(runtime_with_two_blob_stores, unattended) -> None:
     """两个 store 用互不相同的 ref 方案：memory 记录与事件 payload 各自可解。
 
     这是解耦的验收条件——今天双写让两边 ref 恰好相同，任何隐藏的跨命名空间引用
@@ -768,7 +769,7 @@ async def test_event_refs_and_memory_refs_are_independent(runtime_with_two_blob_
     handle = await runtime.start_session(SessionStartParams.create(
         template_id="agent:tpl_echo",
         user_prompt=_MULTIMODAL_PROMPT,
-
+        unattended=unattended,
     ))
     state = await handle.wait_for_finish(timeout=5.0)
     assert state is not None
@@ -777,23 +778,13 @@ async def test_event_refs_and_memory_refs_are_independent(runtime_with_two_blob_
     events = await all_events(runtime.event_store, state.session.id)
     b64 = _MULTIMODAL_PROMPT[1].data
 
-    for event_type, extract in (
-        (EventType.SESSION_CREATED, lambda p: p["user_prompt"]),
-        (EventType.TASK_CREATED, lambda p: p["task"]["user_prompt"]),
-    ):
-        evt = next(e for e in events if e.type == event_type.value)
-        img = _sole_image_part(extract(evt.payload))
-        assert img["source_type"] == "ref", f"{event_type.value} 的图必须是 ref"
-        # 事件里的 ref 归 event store，且必须真能取回字节
-        assert await evt_store.get(img["data"], ctxp) is not None, (
-            f"{event_type.value} 的 ref 必须能由 event store 解开"
-        )
-        # 且它**不是** memory 侧的 ref
-        assert await mem_store.get(img["data"], ctxp) is None, (
-            "事件 payload 里出现了 memory 侧的 ref——两个命名空间不相通，event store 永远打不开它"
-        )
-        # 事件 payload 恒不含字节
-        assert b64 not in json.dumps(evt.payload)
+    assert next(e for e in events if e.type == EventType.SESSION_CREATED).payload["user_prompt"] == ""
+    task_created = next(e for e in events if e.type == EventType.TASK_CREATED)
+    event_img = _sole_image_part(task_created.payload["task"]["user_prompt"])
+    assert event_img["source_type"] == "ref"
+    assert await evt_store.get(event_img["data"], ctxp) is not None
+    assert await mem_store.get(event_img["data"], ctxp) is None
+    assert b64 not in json.dumps(task_created.payload)
 
     # 对照：memory 侧拿到的是自己的 ref，同样能解，且 event store 打不开
     mem_img = _image_parts(await _recall_user_prompt_parts(
@@ -801,10 +792,7 @@ async def test_event_refs_and_memory_refs_are_independent(runtime_with_two_blob_
     assert mem_img.source_type == "ref"
     assert await mem_store.get(mem_img.data, ctxp) is not None
     assert await evt_store.get(mem_img.data, ctxp) is None
-    assert mem_img.data != _sole_image_part(
-        next(e for e in events if e.type == EventType.SESSION_CREATED.value)
-        .payload["user_prompt"],
-    )["data"], "两侧 ref 方案不同，本用例的前提就是它们不相等"
+    assert mem_img.data != event_img["data"], "两侧 ref 方案不同，本用例的前提就是它们不相等"
 
 
 @pytest.mark.asyncio

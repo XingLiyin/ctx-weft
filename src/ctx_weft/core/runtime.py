@@ -2285,6 +2285,8 @@ class CtxWeftRuntime:
         ))
         task_manager.set_session(session)
 
+        if not params.resume:
+            lm.set_current_task(handle.agent_id, handle.task_id)
         self._register_and_drain(session, task_manager)
         if not params.resume:
             self._observe_wait_baselines[session.id] = ObserveWaitBaseline(0, {})

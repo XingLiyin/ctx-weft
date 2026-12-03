@@ -308,6 +308,8 @@ Act 的正常 assistant 回合和软暂停的半截回复通过既有 MemoryEven
 
 用户原文、多模态 part 与工具结果通过统一路径写入。新用户回合在 provisional 窗口暂存，装配可见；确认后才写入持久 memory 和普通事件流，弃轮丢掉暂存。不能为简化 UI 提前确认，也不能把独立后台观察误归进新回合而一起丢弃。
 
+`start_session(resume=False)` 先持久化 Session 和根 Agent，再暂存首条输入和 Task。有人值守和无人值守共用同一提交点，提交前撤回保留 Session 和根 Agent。
+
 `task_memory_fold.py` 和 Finalize 统一负责派发框、finish 对、报告替换与父 scope 回填。观察请求固定 `context_record_ids`；折段只覆盖该段，不吞并新用户输入。晚到报告按已持久化的 finish_policy / 槽位更新，不复活已降级的正文。图片降级与 blob 引用保留各自生命周期，不能把展示文本当成图片原件。
 
 记忆压缩的模型和预算决策在 CompactStep，存储侧原子整理在 MemoryProvider.organize；详细边界见第 3 节。
