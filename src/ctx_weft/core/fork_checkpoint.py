@@ -7,11 +7,9 @@ the checkpoint. No query materializes or repairs source execution.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
 from datetime import datetime
 
 from ctx_weft.core.utils.event import new_event
-from ctx_weft.core.utils.ids import record_id
 from ctx_weft.protocols import MemoryAddress, MemoryScope
 from ctx_weft.protocols.events import EventOrigin, EventType
 from ctx_weft.protocols.runtime import MemorySeedConflictError
@@ -39,6 +37,8 @@ def _group(record):
 
 
 async def prepare_checkpoint(state, ctx):
+    if getattr(getattr(ctx, "config", None), "event_commit_policy", None) == "best_effort":
+        return None
     options = fork_options(state, ctx)
     if not options.get("reply_anchor") or state.task.status == "CANCELED":
         return None
@@ -109,7 +109,6 @@ async def prepare_checkpoint(state, ctx):
                 "fork_checkpoint": checkpoint,
             },
         )
-        pending.id = record_id(observe_id, "fork_checkpoint_prepared")
         state.extra["fork_checkpoint_prepared_event"] = pending
     await ctx.event_bus.emit_batch((pending,))
     draft = deepcopy(pending.payload["fork_checkpoint"])
@@ -117,16 +116,19 @@ async def prepare_checkpoint(state, ctx):
     return deepcopy(draft)
 
 
-def stabilize_applied(event, checkpoint):
-    """Identical receipt identity for foreground, background and cold recovery."""
-    return replace(
-        event,
-        id=record_id(checkpoint["observe_id"], "reply_fork_applied"),
+def checkpoint_applied_event(*, session_id, tenant_id, checkpoint):
+    """The same business fact is submitted by foreground and background Observe."""
+    return new_event(
+        EventType.OBSERVE_APPLIED,
+        session_id=session_id,
+        tenant_id=tenant_id,
+        task_id=checkpoint["task_id"],
+        agent_id=checkpoint["agent_id"],
         timestamp=datetime.fromisoformat(checkpoint["segment_end_at"]),
         origin=EventOrigin.LOOP_OBSERVE,
-        run_id=None,
-        sequence=0,
         causation_id=checkpoint["observe_id"],
+        payload={"task_id": checkpoint["task_id"], "observe_id": checkpoint["observe_id"],
+                 "fork_checkpoint": deepcopy(checkpoint)},
     )
 
 
@@ -140,16 +142,8 @@ def applied_event(state, ctx, checkpoint, *, reason=""):
     }
     if checkpoint is None:
         return make_event(state, EventType.OBSERVE_APPLIED, payload)
-    options = fork_options(state, ctx)
-    payload["fork_checkpoint"] = deepcopy(checkpoint)
-    event = new_event(
-        EventType.OBSERVE_APPLIED,
+    return checkpoint_applied_event(
         session_id=state.session.id,
         tenant_id=ctx.provider_ctx.tenant_id,
-        task_id=state.task.id,
-        agent_id=state.agent.id,
-        origin=EventOrigin.LOOP_OBSERVE,
-        timestamp=datetime.fromisoformat(options["segment_end_at"]),
-        payload=payload,
+        checkpoint=checkpoint,
     )
-    return stabilize_applied(event, checkpoint)

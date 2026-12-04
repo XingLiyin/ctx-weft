@@ -1298,11 +1298,21 @@ class TaskManager:
         return True
 
     async def finish_observe(self, outcome, task_id):
-        from ctx_weft.core.loop.steps.observe import finish_observe
-        if self._tasks.get(task_id) is not None and self._tasks[task_id].status == "CANCELED":
-            from dataclasses import replace
-            outcome = replace(outcome, fork_checkpoint=None)
-        await finish_observe(outcome, task_id, self._emit)
+        if not outcome.observe_id or outcome.observe_report_pending:
+            return
+        task = self._tasks.get(task_id)
+        if outcome.fork_checkpoint and (task is None or task.status != "CANCELED"):
+            from ctx_weft.core.fork_checkpoint import checkpoint_applied_event
+            if self._event_bus is not None:
+                event = checkpoint_applied_event(
+                    session_id=self._session_id,
+                    tenant_id=self._session.tenant_id if self._session else "default",
+                    checkpoint=outcome.fork_checkpoint,
+                )
+                await self._event_bus.emit_batch((event,))
+            return
+        await self._emit(EventType.OBSERVE_APPLIED, task_id=task_id,
+                         payload={"task_id": task_id, "observe_id": outcome.observe_id})
 
     async def _apply_task_switch(self, caller_id: str) -> str:
         # Own arbitration through durable confirmation, then release *before*
@@ -2614,9 +2624,6 @@ class TaskManager:
                 agent_id=agent_id if agent_id is not None else (
                     self._agent_id_of(task_id) if task_id is not None else None),
                 payload=payload, metadata=metadata)
-            if event_type == EventType.OBSERVE_APPLIED and event.payload.get("fork_checkpoint"):
-                from ctx_weft.core.fork_checkpoint import stabilize_applied
-                event = stabilize_applied(event, event.payload["fork_checkpoint"])
             if task_id is not None and event_type in (EventType.TASK_FAILED, EventType.TASK_INTERRUPTED):
                 publish_state = on_committed
 

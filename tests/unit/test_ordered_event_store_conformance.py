@@ -8,15 +8,18 @@ batch_id 幂等与冲突、append 兼容、跨会话隔离、双连接争用、�
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 
+from ctx_weft.core.events.commit_gate import CommitGate
 from ctx_weft.protocols.events import (
     CommitReceipt,
     Event,
     EventConflictError,
     EventStore,
+    EventType,
     StoredEvent,
     supports_ordered_commit,
 )
@@ -75,6 +78,46 @@ async def store_pair(request, tmp_path):
 
 
 # ── 位置唯一单调 + committed_head ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("event_type,payload", [
+    (EventType.REPLY_FORK_CHECKPOINT_PREPARED, {"observe_id": "obs", "fork_checkpoint": {"version": 1}}),
+    (EventType.OBSERVE_APPLIED, {"observe_id": "obs", "fork_checkpoint": {"version": 1}}),
+    (EventType.AGENT_MEMORY_SEED_APPLIED, {"seed_id": "seed", "manifest_hash": "manifest"}),
+])
+async def test_business_operation_concurrent_submissions_return_winning_event(store_pair, event_type, payload):
+    first, second = (CommitGate(store) for store in store_pair)
+    barrier = asyncio.Barrier(2)
+
+    class RacingGate(CommitGate):
+        async def _read_operation(self, event):
+            row = await super()._read_operation(event)
+            if row is None:
+                await barrier.wait()
+            return row
+
+    writer_a, writer_b = (RacingGate(store) for store in store_pair)
+    event = _ev(1, type_=event_type, payload=payload)
+    candidate = replace(event, id="evt_second_candidate")
+    async with asyncio.timeout(10):
+        a, b = await asyncio.gather(writer_a.commit([event]), writer_b.commit([candidate]))
+    assert a == b
+    assert a[0].position == 1 and a[0].event.id in (event.id, candidate.id)
+    assert await store_pair[0].committed_head(event.session_id) == 1
+
+    assert await first.commit([replace(event, id="evt_after_restart")]) == a
+    with pytest.raises(EventConflictError, match="Conflicting"):
+        await second.commit([replace(candidate, payload={**payload, "different": True})])
+    assert await store_pair[0].committed_head(event.session_id) == 1
+
+
+async def test_business_operation_recovers_legacy_hash_event_by_payload(store):
+    legacy = replace(_ev(1, type_=EventType.AGENT_MEMORY_SEED_APPLIED,
+                         payload={"seed_id": "seed", "manifest_hash": "manifest"}), id="seed_legacy_hash")
+    receipt = await store.append_batch(legacy.session_id, legacy.id, [legacy])
+    recovered = await CommitGate(store).commit([replace(legacy, id="evt_new_candidate")])
+    assert recovered == list(receipt.records)
+    assert await store.committed_head(legacy.session_id) == 1
 
 
 async def test_positions_increase_and_head_tracks(store):

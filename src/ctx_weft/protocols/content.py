@@ -10,6 +10,8 @@ import base64
 import binascii
 import dataclasses
 import logging
+from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Union
 
@@ -38,6 +40,7 @@ __all__ = [
     "validate_content",
     "content_has_image",
     "content_to_text",
+    "retain_blob_refs",
     "content_to_jsonable",
     "content_from_jsonable",
     "normalize_content_parts",
@@ -537,7 +540,11 @@ async def externalize_content(
             continue
         media_type = part.media_type
         if part.source_type == "ref":
-            stored = await source_blob_store.get(part.data, ctx)
+            if source_blob_store is blob_store:
+                async with retain_blob_refs(blob_store, (part.data,)):
+                    stored = await source_blob_store.get(part.data, ctx)
+            else:
+                stored = await source_blob_store.get(part.data, ctx)
             if stored is None:
                 raise InvalidContentError(f"Image reference is unavailable: {part.data}")
             raw, stored_type = stored
@@ -559,6 +566,16 @@ async def externalize_content(
             )
         )
     return out
+
+
+def retain_blob_refs(store: EventBlobStore | MemoryBlobStore | None, refs: Iterable[str]):
+    """Hold existing bytes while publishing references to a locally collected store."""
+    retain = getattr(store, "retain", None)
+    if callable(retain):
+        refs = tuple(dict.fromkeys(refs))
+        if refs:
+            return retain(refs)
+    return nullcontext()
 
 
 async def normalize_content(

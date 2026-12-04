@@ -792,6 +792,7 @@ async def foreground_stop_checkpoint(state, ctx):
     pause = getattr(ctx, "pause_token", None)
     if pause is None or not pause.is_paused or getattr(ctx, "hitl", None) is None:
         return
+    from ctx_weft.core.fork_checkpoint import fork_options
     from ctx_weft.core.loop.steps.act import _park_for_interrupt
 
     closure = []
@@ -807,7 +808,7 @@ async def foreground_stop_checkpoint(state, ctx):
         "task_id": state.task.id, "observe_id": identity,
         "reason": "foreground_interrupted"}))
     await _park_for_interrupt(state, ctx, edit=True, preceding_events=tuple(closure),
-                              reply_anchor=_execution(ctx).options.get("reply_anchor"),
+                              reply_anchor=fork_options(state, ctx).get("reply_anchor"),
                               replaces_observe_id=identity,
                               replace_user_turn_id=state.extra.get("waiting_hitl_id", ""))
 
@@ -1355,14 +1356,6 @@ async def request_background_observe(state, ctx, options):
     if "fork_base_record_ids" in options:
         intent["fork_base_record_ids"] = list(options["fork_base_record_ids"])
     await ctx.event_bus.emit(make_event(state, EventType.OBSERVE_REQUESTED, intent))
-
-
-async def finish_observe(outcome, task_id, emit):
-    """Called after foreground run/task settlement, using its original envelope emitter."""
-    if outcome.observe_id and not outcome.observe_report_pending:
-        await emit(EventType.OBSERVE_APPLIED, task_id=task_id,
-                   payload={"task_id": task_id, "observe_id": outcome.observe_id,
-                            **({"fork_checkpoint": outcome.fork_checkpoint} if outcome.fork_checkpoint else {})})
 
 
 def blocks_actor_recovery(info):

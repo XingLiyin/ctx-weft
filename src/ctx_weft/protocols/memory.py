@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -22,6 +24,14 @@ from typing import Literal, Protocol, runtime_checkable
 from ctx_weft.protocols import content as content_protocol
 from ctx_weft.protocols.context import ProviderContext
 from ctx_weft.protocols.content import BLOB_REF_PREFIX, ContentPart
+
+
+def seed_manifest_digest(value: object) -> str:
+    """Canonical SHA-256 for JSON seed manifests and related identity material."""
+    encoding = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoding).hexdigest()
+
 
 # ── Event types ───────────────────────────────────────────────────────────────
 

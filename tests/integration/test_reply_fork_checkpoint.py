@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from ctx_weft import ForkCheckpointUnavailableError, RuntimeShutdownError
+from ctx_weft import ForkCheckpointUnavailableError, RuntimeConfig, RuntimeShutdownError, SessionStartParams
 from ctx_weft.core.control.reducers import rebuild_view
 from ctx_weft.core.loop.task_memory_fold import build_finish_slots
 from ctx_weft.protocols import (
@@ -61,10 +61,10 @@ class ReplyLLM(MockLLMAdapter):
         return self._stream(MockResponse(text=f"answer {len(self.actor_requests)}"), request)
 
 
-def core_with(llm, store=None, memory=None):
+def core_with(llm, store=None, memory=None, *, config=None):
     agents = InlineAgentTemplateProvider()
     agents.register(make_echo_template())
-    core = make_runtime(agent_provider=agents, llm=llm, event_store=store)
+    core = make_runtime(agent_provider=agents, llm=llm, event_store=store, config=config)
     core.providers.register_memory(memory or InMemoryMemoryProvider())
     return core
 
@@ -374,6 +374,8 @@ async def test_unknown_checkpoint_receipt_confirms_original_batch(
         rows = await wait_for(lambda: applied_rows(core, "source"))
         assert len(rows) == 1
         assert all(attempt == attempts[0] for attempt in attempts)
+        bid, (event,) = attempts[0]
+        assert event.id.startswith("evt_") and len(event.id) == 30 and bid != event.id
         assert len(llm.actor_requests) == llm.observations == 1
         cp = rows[0].event.payload["fork_checkpoint"]
         result = await core.fork_session_from_response(
@@ -386,6 +388,59 @@ async def test_unknown_checkpoint_receipt_confirms_original_batch(
         )
     finally:
         monkeypatch.undo()
+        await core.close()
+
+
+@pytest.mark.asyncio
+async def test_best_effort_finishes_observe_without_creating_fork_checkpoint():
+    core = core_with(ReplyLLM(), config=RuntimeConfig(event_commit_policy="best_effort"))
+    try:
+        await start(core, unattended=True)
+
+        async def applied_observes():
+            return await core.event_store.read_range("source", include_types=(EventType.OBSERVE_APPLIED,))
+
+        retired, = await wait_for(applied_observes)
+        assert "fork_checkpoint" not in retired.event.payload
+        assert not await core.event_store.read_range(
+            "source", include_types=(EventType.REPLY_FORK_CHECKPOINT_PREPARED,),
+        )
+        assert not (await rebuild_view(core.event_store, "source")).pending_observe
+    finally:
+        with pytest.raises(RuntimeShutdownError, match="best_effort"):
+            await core.close()
+
+
+@pytest.mark.asyncio
+async def test_pause_after_preparation_preserves_reply_binding(monkeypatch):
+    core = core_with(ReplyLLM())
+    prepared, resume = asyncio.Event(), asyncio.Event()
+    original_append = core.event_store.append_batch
+    retired = []
+
+    async def pause_after_prepare(sid, bid, events):
+        receipt = await original_append(sid, bid, events)
+        if events[0].type == EventType.REPLY_FORK_CHECKPOINT_PREPARED and not retired:
+            retired.append(events[0].payload["fork_checkpoint"])
+            prepared.set()
+            await resume.wait()
+        return receipt
+
+    monkeypatch.setattr(core.event_store, "append_batch", pause_after_prepare)
+    try:
+        await core.start_session(SessionStartParams.create(
+            session_id="source", template_id="agent:tpl_echo", user_prompt="first", unattended=True,
+        ))
+        await asyncio.wait_for(prepared.wait(), 6)
+        assert await core.pause_session("source")
+        resume.set()
+        applied, = await wait_for(lambda: applied_rows(core, "source"))
+        checkpoint = applied.event.payload["fork_checkpoint"]
+        assert checkpoint["observe_id"] != retired[0]["observe_id"]
+        assert checkpoint["reply_anchor"] == retired[0]["reply_anchor"]
+        assert not (await rebuild_view(core.event_store, "source")).pending_observe
+    finally:
+        resume.set()
         await core.close()
 
 

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import logging
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ctx_weft.protocols import BLOB_REF_PREFIX, EventBlobStore, MemoryBlobStore, ProviderContext
+from ctx_weft.protocols.content import InvalidContentError
 
 logger = logging.getLogger(__name__)
 
@@ -74,10 +77,70 @@ class FsBlobStore(MemoryBlobStore, EventBlobStore):
         `get` 读到；本仓 store 协议全是 async，阻塞 IO 经 `asyncio.to_thread` 执行。
         """
         sha = hashlib.sha256(data).hexdigest()
-        await asyncio.to_thread(self._put_sync, sha, data, media_type)
+        while not await asyncio.to_thread(self._put_sync, sha, data, media_type):
+            await asyncio.sleep(0.01)
         return f"{BLOB_REF_PREFIX}{sha}"
 
-    def _put_sync(self, sha: str, data: bytes, media_type: str) -> None:
+    def _put_sync(self, sha: str, data: bytes, media_type: str) -> bool:
+        with contextlib.ExitStack() as locks:
+            if not self._try_lock(sha[:2], locks):
+                return False
+            self._write_blob(sha, data, media_type)
+            return True
+
+    def _try_lock(self, stripe: str, locks: contextlib.ExitStack) -> bool:
+        # The lock files are stable and shared by all instances using this root.
+        # Stripes bound their number and are acquired in order for multi-blob writes.
+        directory = self._root / ".locks"
+        directory.mkdir(parents=True, exist_ok=True)
+        with contextlib.ExitStack() as attempt:
+            handle = attempt.enter_context((directory / stripe).open("a+b"))
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    return False
+                raise
+            locks.enter_context(attempt.pop_all())
+        return True
+
+    @contextlib.asynccontextmanager
+    async def retain(self, refs: Iterable[str]):
+        """Keep existing blobs alive until a caller finishes publishing references."""
+        shas = set()
+        for ref in refs:
+            sha = _safe_sha(ref.removeprefix(BLOB_REF_PREFIX))
+            if not ref.startswith(BLOB_REF_PREFIX) or sha is None:
+                raise InvalidContentError(f"Invalid image reference: {ref}")
+            shas.add(sha)
+        with contextlib.ExitStack() as locks:
+            for stripe in sorted({sha[:2] for sha in shas}):
+                while not self._try_lock(stripe, locks):
+                    await asyncio.sleep(0.01)
+            self._renew(shas)
+            try:
+                yield
+            finally:
+                # A sweep may already hold a mark taken before the commit.
+                self._renew(shas)
+
+    def _renew(self, shas: set[str]) -> None:
+        for sha in shas:
+            _, path, _ = self._paths(sha)
+            try:
+                os.utime(path, None)
+            except FileNotFoundError as exc:
+                raise InvalidContentError(f"Image reference is unavailable: {BLOB_REF_PREFIX}{sha}") from exc
+
+    def _write_blob(self, sha: str, data: bytes, media_type: str) -> None:
         subdir, data_path, meta_path = self._paths(sha)
         subdir.mkdir(parents=True, exist_ok=True)
         if data_path.exists():
@@ -155,10 +218,8 @@ class FsBlobStore(MemoryBlobStore, EventBlobStore):
            put 一份被引用者已全部失效的旧字节，也会重新打开这个窗口——宽限期对这种
            情况同样保护。
 
-        `now` 若传入 naive datetime（无 tzinfo），按 UTC 归一——本类内部一律用
-        tz-aware UTC 计时（文件 mtime 经 `datetime.fromtimestamp(..., tz=UTC)` 转换），
-        naive/aware 混比较会被 Python 直接 raise TypeError；调用方多半是把 `now`
-        当一个测试钩子传，不该因为忘记带时区而在这里炸掉。
+        宿主传入活引用扫描开始时的 `now`，让扫描及随后删除共用同一切面。
+        `now` 为 naive datetime 时按 UTC 归一。
         """
         now = now or datetime.now(UTC)
         if now.tzinfo is None:
@@ -187,17 +248,20 @@ class FsBlobStore(MemoryBlobStore, EventBlobStore):
                 sha = entry.name
                 if sha in live_shas:
                     continue
-                try:
-                    mtime = datetime.fromtimestamp(entry.stat().st_mtime, tz=UTC)
-                except OSError:
-                    continue
-                if mtime >= cutoff:
-                    continue
-                try:
-                    entry.unlink()
-                except OSError:
-                    continue
-                with contextlib.suppress(OSError):
-                    (subdir / f"{sha}.meta").unlink()
-                deleted += 1
+                with contextlib.ExitStack() as locks:
+                    if self._try_lock(sha[:2], locks):
+                        deleted += self._remove_if_expired(entry, cutoff)
         return deleted
+
+    @staticmethod
+    def _remove_if_expired(entry: Path, cutoff: datetime) -> bool:
+        try:
+            mtime = datetime.fromtimestamp(entry.stat().st_mtime, tz=UTC)
+            if mtime >= cutoff:
+                return False
+            entry.unlink()
+        except OSError:
+            return False
+        with contextlib.suppress(OSError):
+            entry.with_suffix(".meta").unlink()
+        return True

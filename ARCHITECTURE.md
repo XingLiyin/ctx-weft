@@ -272,7 +272,7 @@ ID。前台暂停交接将 anchor 和 replaces_observe_id 交给新的 recap 请
 `core/fork_checkpoint.py` 在移交下一轮前，将请求时的 AGENT 输入与本 Observe 明确
 拥有的 AGENT 写入及分组成员合并，持久化 ReplyForkCheckpointPrepared。后来的 Agent
 写入不会混进旧回复。前后台均仅在 ObserveApplied 提交时通过其 fork_checkpoint 字段
-开放这份固定 ID 集；Prepared/Applied 使用稳定封套，冷恢复不重新选择当前视图。
+开放这份固定 ID 集；Prepared/Applied 以 Observe ID 和阶段确认原批次，冷恢复不重新选择当前视图。
 短段免折或报告为空可以保留原 AGENT 记忆，不编造摘要。TASK 段摘要和原始工具过程均
 不转入分支；所选回复显式补入，已有 final_reply 时去重。
 
@@ -377,7 +377,7 @@ Observe 等待任务处置从原请求位置开始，
 ## 11. 事件、提交与快照
 
 - 当前事件与瞬态集合定义在 `protocols/events.py`。required 策略下先由 CommitGate 确认持久化，再 fanout；best_effort 是显式策略，不能因存储失败自动降级。
-- `append_batch` 同会话原子提交；batch_id 和事件封套在重试中保持原样。同 batch 不同内容应冲突，不换 ID 盲目补发。存储隔离解除前不恢复业务副作用。
+- `append_batch` 同会话原子提交；batch_id 和事件封套在同进程重试中保持原样。三个分支确认事件使用普通 `evt_<ULID>`，由会话、事件阶段及 payload 中的 `observe_id` 或 `seed_id` 派生批次键。冷恢复从已有日志确认业务事实并采用原事件，同一业务键的内容冲突明确失败。存储隔离解除前不恢复业务副作用。
 - 存储按会话分配严格递增 position；事件 ID / timestamp / run sequence 都不能替代提交游标。恢复、投影及快照读取固定 committed head 切面。
 - EventStore 的区间读统一为 `read_range`，支持区间、类型、任务关联、批量事件 ID、run ID、JSON 字符串精确匹配及字段投影；筛选在存储层完成。`read_last_of_type` 读取最近类型事件，`list_session_ids` 枚举日志分区供启动校准。协议没有 append / replay / read_session_events_of_types 兼容入口。构造时的三方法有序提交检查不代表只需实现那三个方法。
 - `EventReadProjection` 返回明确不完整的 ProjectedEvent，筛行在原事件上完成；不能把投影 DTO 当完整事件写回。字段裁剪用于轻量恢复/查询，不能在 Python 先读全正文再假装有界读取。

@@ -23,6 +23,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 
+from ctx_weft.core.utils.ids import generate_id
 from ctx_weft.protocols.events import (
     TRANSIENT_EVENT_TYPES,
     Event,
@@ -87,7 +88,9 @@ class _RoundWindow:
 class _Delivery:
     events: tuple[Event, ...]
     callback: Callable | None = None
+    operation: bool = False
     positions: dict[str, int] | None = None
+    committed_events: tuple[Event, ...] = ()
     callback_done: bool = False
     notified: int = 0
     done: bool = False
@@ -138,17 +141,28 @@ class InProcessEventBus(EventBus):
         await self._deliver_batch(events, on_committed=on_committed)
 
     async def _deliver_batch(self, events, *, on_committed=None, recovering=False):
-        key = (events[0].session_id, events[0].id)
-        if key in self._recovered_deliveries:
-            if self._recovered_deliveries[key].events != tuple(events):
-                raise EventConflictError(f"Recovered batch {key[1]!r} cannot be changed")
-            return
-        delivery = self._deliveries.setdefault(key, _Delivery(tuple(deepcopy(events)), on_committed))
-        if delivery.events != tuple(events):
-            raise EventConflictError(f"Pending batch {key[1]!r} cannot be changed")
+        batch_for_operation = getattr(self._gate, "operation_batch_id", None)
+        operation_id = batch_for_operation(events) if batch_for_operation is not None else None
+        key = (events[0].session_id, operation_id or events[0].id)
+        existing = self._recovered_deliveries.get(key) or self._deliveries.get(key)
+        if existing is not None:
+            same = (self._gate.same_submission(existing.events, events, operation=True)
+                    if operation_id else existing.events == tuple(events))
+            if not same:
+                raise EventConflictError(f"Pending or recovered batch {key[1]!r} cannot be changed")
+            if existing.done:
+                return
+        delivery = existing
+        if delivery is None:
+            delivery = _Delivery(tuple(deepcopy(events)), on_committed, operation=bool(operation_id))
+            self._deliveries[key] = delivery
         delivery.recovering |= recovering
         try:
             await self._deliver_registered(key, delivery)
+        except EventConflictError:
+            if delivery.operation and delivery.positions is None and self._deliveries.get(key) is delivery:
+                self._deliveries.pop(key)
+            raise
         except PersistenceUnavailableError as exc:
             # Wait only for this receipt, never for full runtime reconciliation:
             # the producer still owns its assistant/tool memory lock here.
@@ -171,12 +185,19 @@ class InProcessEventBus(EventBus):
             if delivery.positions is None:
                 stored = await self._gate.commit(list(delivery.events), batch_id=key[1]) if self._gate else []
                 delivery.positions = {row.event.id: row.position for row in stored}
+                delivery.committed_events = delivery.events
+                if delivery.operation:
+                    # A recovered or concurrent caller may adopt a committed row.
+                    # Its original writer owns notification; a fresh candidate does not.
+                    delivery.committed_events = tuple(
+                        row.event for row in stored if row.event.id == delivery.events[0].id
+                    )
             if not delivery.callback_done:
                 delivery.callback_done = True
                 if delivery.callback is not None:
                     delivery.callback()
-            while delivery.notified < len(delivery.events):
-                event = delivery.events[delivery.notified]
+            while delivery.notified < len(delivery.committed_events):
+                event = delivery.committed_events[delivery.notified]
                 self._track_background_run(event)
                 delivery.notifying_task = asyncio.current_task()
                 try:
@@ -317,31 +338,22 @@ class InProcessEventBus(EventBus):
                     # 封套字段逐个照抄触发它的那条事件，**`tenant_id` 也在内**：
                     # `Event.tenant_id` 有缺省值 `"default"`，漏抄一个就把这条元事件归到
                     # 了别的租户。它是瞬态、不落库，但按 tenant 分流的订阅者照样会分错。
+                    notice = Event(
+                        id=generate_id("evt"), run_id=event.run_id, sequence=0,
+                        session_id=event.session_id, type=EventType.EVENTS_DROPPED,
+                        timestamp=event.timestamp, task_id=event.task_id,
+                        agent_id=event.agent_id, tenant_id=event.tenant_id,
+                        payload={"subscriber_id": sub.id, "position": position, "dropped": sub.dropped},
+                    )
                     try:
-                        sub.queue.put_nowait(Event(
-                            id=f"evt_dropped_{sub.id}_{position}",
-                            run_id=event.run_id, sequence=0,
-                            session_id=event.session_id, type=EventType.EVENTS_DROPPED,
-                            timestamp=event.timestamp, task_id=event.task_id,
-                            agent_id=event.agent_id, tenant_id=event.tenant_id,
-                            payload={"subscriber_id": sub.id, "position": position,
-                                     "dropped": sub.dropped},
-                        ))
+                        sub.queue.put_nowait(notice)
                     except asyncio.QueueFull:
                         try:
                             sub.queue.get_nowait()
                         except asyncio.QueueEmpty:
                             pass
                         try:
-                            sub.queue.put_nowait(Event(
-                                id=f"evt_dropped_{sub.id}_{position}",
-                                run_id=event.run_id, sequence=0,
-                                session_id=event.session_id, type=EventType.EVENTS_DROPPED,
-                                timestamp=event.timestamp, task_id=event.task_id,
-                                agent_id=event.agent_id, tenant_id=event.tenant_id,
-                                payload={"subscriber_id": sub.id, "position": position,
-                                         "dropped": sub.dropped},
-                            ))
+                            sub.queue.put_nowait(notice)
                         except asyncio.QueueFull:
                             pass  # 极端 churn：只剩 warning 日志兜底
 
