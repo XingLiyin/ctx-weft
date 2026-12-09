@@ -378,8 +378,8 @@ SM 的输入只有四类，全部来自 TaskManager，每一类都是一个独�
 
 | 事件 | payload | 含义 · 状态效果 |
 |---|---|---|
-| `AgentInstantiated` | `template_id` `template_version` `llm_account` `llm_model` | **事件流里唯一记录「该 agent 用哪个模板」的地方**——树形结构推算不出模板，而授权按模板做策略。冷 resume 拿不到它，子 agent 就会顶着 root 的模板身份 |
-| `AgentLlmChanged` | `llm_account` `llm_model` `reason` | 换模型：写 `AgentView` 的 `llm_account` / `llm_model` 两个字段，不碰任何 task / session 状态 |
+| `AgentInstantiated` | `template_id` `template_version` `llm_account` `llm_model` `llm_config` | **事件流里唯一记录「该 agent 用哪个模板」的地方**——树形结构推算不出模板，而授权按模板做策略。冷 resume 拿不到它，子 agent 就会顶着 root 的模板身份。事件也记录该 agent 的初始模型选择及调用配置 |
+| `AgentLlmChanged` | `llm_account` `llm_model` `llm_config` `reason` | 模型选择或调用配置发生变化，更新 `AgentView` 中对应的三个字段 |
 
 ### 2.6 Context · 1
 
@@ -560,21 +560,33 @@ TM 区分前两者靠的是 **task 状态**，那本来就是它自己的领域�
 
 ### 3.6 LLM · 7
 
-`origin` 区分是哪个子循环在跑：`loop.act` / `loop.observe` / `loop.background_observe` /
-`loop.recognize_intent`。V2 之前这是靠**四套同形的独立类型**做的（`BackgroundObserve*`
-那一族），合并后由 `origin` 承担。
+`origin` 标识发起调用的步骤，包括 `loop.act`、`loop.observe`、`loop.background_observe`、
+`loop.compact` 和 `loop.recognize_intent`。V2 之前这是靠**四套同形的独立类型**做的
+（`BackgroundObserve*` 那一族），合并后由 `origin` 承担。
 
 | 事件 | payload | 含义 |
 |---|---|---|
-| `LLMRequestStarted` | `request_id` `model` `llm_account` `turn`/`round` | 本轮 LLM 调用开始 |
-| `LLMPromptSent` | `request_id` `turn`/`round` `system` `messages:[{role, content}]` `tool_names` | 完整 prompt，供调试。`content` 经 `redact_content_for_event` 变成**带截断的预览串，不可回读** |
+| `LLMRequestStarted` | `request_id` `model` `llm_account` `turn` | 本轮 LLM 调用开始 |
+| `LLMPromptSent` | `request_id` `turn` `tool_names` `llm_config` 加结构化 prompt 装配输入或兼容预览字段 | 记录 prompt 诊断输入及应用输出预算后交给 adapter 的调用配置 |
 | `LLMTokenStreamed` ⚡ | `request_id` `delta` | 正文 token delta |
 | `LLMReasoningStreamed` ⚡ | `request_id` `delta` | extended thinking delta |
-| `LLMResponseFinished` | `request_id` `memory_id?` `content` `reasoning` `tool_calls:[{id,name,arguments}]` `usage` `llm_model` `llm_account` `finish_reason` `turn`/`round` | 正常完成承载本轮完整结果；Act/Observe/Compact 暂停/取消且已有用量时，`finish_reason=paused/cancelled` 仅保留用量，正文、思考与工具声明为空，不带 `memory_id`。RecognizeIntent 沿用原有部分结果收尾。act 正常完成的 `memory_id` 指向 assistant 回合记录；不直接保存消息的调用及旧事件可缺省。`llm_model`/`llm_account` 为实际调用值 |
+| `LLMResponseFinished` | `request_id` `memory_id?` `content` `reasoning` `tool_calls:[{id,name,arguments}]` `usage` `llm_model` `llm_account` `finish_reason` `turn?` | 正常完成承载本轮完整结果；Act/Observe/Compact 暂停/取消且已有用量时，`finish_reason=paused/cancelled` 仅保留用量，正文、思考与工具声明为空，不带 `memory_id`。RecognizeIntent 的收尾事件省略 `turn`，中断时可携带部分结果。Act 正常完成的 `memory_id` 指向 assistant 回合记录；不直接保存消息的调用及旧事件可缺省 |
 | `LLMResponseDiscarded` | `request_id` `reason` `error_code` `error` `will_retry` `usage` `usage_known` `llm_model` `llm_account` | outage 作废生成，或调用失败/超时且已有用量；旧流已关闭。消费方清空此 request 的临时正文/思考，下一段从空状态开始。无正文和工具声明，不摄入 memory；已知 usage 是实际消耗，未知不推算 |
-| `LLMRetryTriggered` ⚡ | `request_id` `attempt` `max_attempts` `next_delay_sec` `error_code` `error` | outage 类故障退避重试。中途故障先发 `LLMResponseDiscarded`。所有重试共用 request_id，没有 attempt_id；`attempt` 仅为次数预算/进度 |
+| `LLMRetryTriggered` ⚡ | `request_id` `attempt` `max_attempts` `next_delay_sec` `error_code` `error` | 可重试的 LLM outage 触发网关退避，压缩摘要校验失败可触发重新生成。`attempt` 表示触发重试的本次尝试序号 |
 
-流式恢复：`LLMRequestStarted`/`LLMPromptSent` 每次逻辑调用只发一次。重试严格串行，旧流关闭并解除结果引用后才发废弃事件，再退避并创建全新累积状态。失败正文、思考、工具参数和 provider_state 不传入下一次请求，不写入业务 memory、不执行工具。正常结果仍由调用方发一次 `LLMResponseFinished`。次数共用 `llm_self_heal_max_attempts`；首次中途断流另启 `llm_midstream_recovery_max_duration_sec` 窗口，后续不刷新，只限制下一次首包等待和退避，不中断正常持续输出。预算耗尽沿原有 LLM outage 路径进入 INTERRUPTED。会话用户输入/HITL 的提交不随生成废弃回滚。
+模型名和账号来自本次执行解析出的 `ResolvedModel`。请求开始事件使用 `payload.model`，
+完成和废弃事件使用 `payload.llm_model`，三者都使用 `payload.llm_account`。实时消费正文或思考增量时，
+可用 `payload.request_id` 关联 `LLMRequestStarted`，取得模型名和账号。
+
+常规引擎调用把结构化装配输入写入 `LLMPromptSent.payload`，包括 `version=1`、`purpose`、
+`template_id`、`memory_blocks`、`appended_messages` 和 `tools` 等字段。兼容路径在缺少装配输入时
+写入 `system` 和 `messages`。`messages[].content` 经 `redact_content_for_event` 渲染为文本，
+纯文本原样保留，图片以占位符表示。
+
+网关流式自愈的各次尝试共用原 `request_id`，`LLMRequestStarted` 和 `LLMPromptSent` 在进入重试循环前各发一次。重试严格串行，旧流关闭并解除结果引用后才发废弃事件，再退避并创建全新累积状态。失败正文、思考、工具参数和 provider_state 不传入下一次请求，不写入业务 memory、不执行工具。正常结果仍由调用方发一次 `LLMResponseFinished`。次数共用 `llm_self_heal_max_attempts`；首次中途断流另启 `llm_midstream_recovery_max_duration_sec` 窗口，后续不刷新，只限制下一次首包等待和退避，不中断正常持续输出。预算耗尽沿原有 LLM outage 路径进入 INTERRUPTED。会话用户输入/HITL 的提交不随生成废弃回滚。
+
+压缩摘要校验失败后若需要重新生成，`LLMRetryTriggered` 引用刚完成的请求，`next_delay_sec` 为 `0`。
+下一次生成使用新的 `request_id`，并发送对应的 `LLMRequestStarted` 和 `LLMPromptSent`。
 
 `usage` 的七个计数字段均为非负整数或 `null`：`null` 表示未报告，`0` 表示明确报告为零。仅在操作数全部已知时派生 total / 未缓存输入；不把缺失值填零。已有 `usage_known` 表示至少一个字段已知，包括明确的零。同一尝试按字段保留最新已知值：后续 null 不抹掉旧值，明确的 0 可以覆盖旧值；累计计数替换而不相加。相关操作数更新且齐全时重新派生 total / 未缓存输入，显式上报的对应值优先。重试不继承这些值。已收到的 usage 不受正文接收位置影响；失败尝试由 Discarded 承载后解除结果引用，后续重试和 Finished 不重复携带这份用量。没有收到任何用量时不会为了暂停/取消新增 Finished。中断用量事件走现有 `emit_batch`，不随未提交业务轮次一起撤销，不提交该轮正文或用户输入。恢复输出时忽略 `finish_reason=paused/cancelled` 的用量事件。正常 Act 完成后，若在等待记忆初始化/写锁时被取消且尚未登记原回复，则以原事件 ID 保留纯用量；原回复一旦登记，继续由既有 pending/batch 确认，不另发一份用量。存储失败不转成模型失败，不另造完成事件。
 
