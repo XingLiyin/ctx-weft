@@ -10,11 +10,16 @@ from ctx_weft.core.assembler.context import PromptContext
 from ctx_weft.core.control.reducers import deserialize_view, rebuild_view, serialize_view
 from ctx_weft.core.control.startup_view import rebuild_startup_view
 from ctx_weft.core.utils.event import new_event
-from ctx_weft.protocols import MemoryAddress, MemoryEvent, MemoryKind, MemoryScope, ProviderContext
+from ctx_weft.protocols import MemoryAddress, MemoryEvent, MemoryKind, MemoryScope, ProviderContext, seed_manifest_digest
 from ctx_weft.protocols.events import EventType
 from ctx_weft.protocols.llm import ModelCallConfig, serialize_call_config
 from tests._snapshot_helpers import seed_snapshot
 from tests.unit.test_runtime_initialization_queries import container, runtime
+
+
+def test_seed_manifest_digest_preserves_the_existing_wire_format():
+    records = [{"id": "r1", "content": "中", "metadata": {"z": 1, "a": True}}]
+    assert seed_manifest_digest(records) == "706580b68c804aa3f148b59b71f6f12fe884cd254b35bc6223cafc9f05239d4c"
 
 
 async def source(core, *, tools=False, inline=False):
@@ -280,7 +285,8 @@ async def test_failure_and_cold_retry_use_target_owned_plan(monkeypatch, failure
         "selected answer",
     ]
     rows = await cold.event_store.read_range("branch")
-    assert sum(r.event.type == EventType.AGENT_MEMORY_SEED_APPLIED for r in rows) == 1
+    applied, = [r.event for r in rows if r.event.type == EventType.AGENT_MEMORY_SEED_APPLIED]
+    assert applied.id.startswith("evt_") and len(applied.id) == 30
     await cold.close()
 
 

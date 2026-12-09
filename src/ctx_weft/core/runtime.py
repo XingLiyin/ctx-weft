@@ -956,6 +956,7 @@ class CtxWeftRuntime:
             from ctx_weft.core.events.commit_gate import CommitGate
             self._commit_gate = CommitGate(self.event_store,
                 on_unavailable=self._mark_storage_unavailable,
+                get_blob_store=self.providers.get_event_blob_store,
                 max_attempts=self._config.storage_commit_max_attempts,
                 base_delay=self._config.storage_recovery_base_delay_sec)
             self._event_bus.attach_commit_gate(self._commit_gate)
@@ -2285,6 +2286,8 @@ class CtxWeftRuntime:
         ))
         task_manager.set_session(session)
 
+        if not params.resume:
+            lm.set_current_task(handle.agent_id, handle.task_id)
         self._register_and_drain(session, task_manager)
         if not params.resume:
             self._observe_wait_baselines[session.id] = ObserveWaitBaseline(0, {})

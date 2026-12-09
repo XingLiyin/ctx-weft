@@ -132,6 +132,7 @@ from ctx_weft.protocols.memory import (
     NullMemoryBlobStore,
     Subscription,
     load_records,
+    seed_manifest_digest,
 )
 from ctx_weft.protocols.agent import AgentState
 from ctx_weft.protocols.runtime import InitializationReport, QueryResult, SessionDetail, SessionInitializationResult, SessionStateSummary, SessionForkResult, MemorySeedConflictError, ForkCheckpointUnavailableError
@@ -254,6 +255,7 @@ __all__ = [
     "MemoryAddress",
     "Subscription",
     "load_records",
+    "seed_manifest_digest",
     # Blob store（多模态字节侧，与 MemoryProvider 同模块）
     "MemoryBlobStore",
     "NullMemoryBlobStore",

@@ -231,7 +231,7 @@ class SessionRegistry:
 
         session = Session(
             id=sid,
-            user_prompt=user_prompt,
+            user_prompt="",
             tenant_id=tenant_id,
             root_agent_id=agent_id,
             llm_provider=llm_account or "",
@@ -246,8 +246,7 @@ class SessionRegistry:
         # projection inserts the agent/task row with a FK on session_id → sessions.id,
         # so the session row must be projected first.
         ts = now_utc()
-        # 保 ref、不落字节、不拍扁（裁定 2026-08-27）——本事件参与状态重建（reducers
-        # 的 SESSION_CREATED 分支），拍扁会让重放后「曾有一张图」无痕。
+        # 首条输入随 TaskCreated 提交，SessionCreated 先持久化会话身份。
         # **不带 template_id**（2026-10-07）：「会话的模板」这个概念已经不存在了。模板是
         # per-agent 的——一个 session 里同时跑着不同型号的 agent 是常态，真相是每个 agent
         # record 的 `template_id`（`AgentInstantiated` 钉死），而 root agent 的那份就在紧
@@ -260,7 +259,7 @@ class SessionRegistry:
         # 本该是一条 UPDATE。宿主已改为直接读那一列，这里就没有读者了。
         await self.event_bus.emit(self.creation_event(
             session_id=sid, tenant_id=tenant_id, agent_id=agent_id,
-            user_prompt=user_prompt_event_jsonable,
+            user_prompt="",
             llm=ModelChoice(account=llm_account or "", model=llm_model or "", config=config),
             timestamp=ts))
         # 登记 record + 发 AgentInstantiated（root 没有 parent_agent_id，
@@ -282,9 +281,11 @@ class SessionRegistry:
             # 「没有任务」就自己宣告结束。
             return session, None, self._new_task_manager(session)
 
-        root_task, task_manager = await self._make_root_task_manager(
-            session, user_prompt, initial_task_settings, user_prompt_event_jsonable,
-            unattended=unattended, port_key=port_key,
+        root_task, task_manager = self._make_root_task_manager(
+            session, user_prompt, initial_task_settings, unattended=unattended, port_key=port_key,
+        )
+        await task_manager.push_task(
+            root_task, user_prompt_event_jsonable=user_prompt_event_jsonable, provisional=True,
         )
 
         return session, root_task, task_manager
@@ -357,14 +358,15 @@ class SessionRegistry:
             llm_model=llm_model or "",
             created_at=now_utc(),
         )
-        root_task, task_manager = await self._make_root_task_manager(
-            session, user_prompt, initial_task_settings, user_prompt_event_jsonable,
+        root_task, task_manager = self._make_root_task_manager(
+            session, user_prompt, initial_task_settings,
             unattended=unattended, port_key=port_key, task_manager=task_manager,
         )
+        await task_manager.push_task(root_task, user_prompt_event_jsonable=user_prompt_event_jsonable)
 
         logger.info("Session %s resumed (agent=%s)", session_id, sess_proj.root_agent_id)
 
-        # 同 SESSION_CREATED：保 ref、不落字节、不拍扁。
+        # 保 ref、不落字节、不拍扁。
         await self._emit(EventType.SESSION_RESUMED, session_id, tenant_id, payload={
             "user_prompt": user_prompt_event_jsonable,
             "root_agent_id": sess_proj.root_agent_id,
@@ -398,18 +400,17 @@ class SessionRegistry:
         tm.set_session(session)
         return tm
 
-    async def _make_root_task_manager(
+    def _make_root_task_manager(
         self,
         session: Session,
         user_prompt: "str | list[ContentPart]",
         settings: NormalTaskSettings | None,
-        user_prompt_event_jsonable: "str | list[dict] | None" = None,
         *,
         unattended: bool = False,
         port_key: str | None = None,
         task_manager: TaskManager | None = None,
     ) -> tuple[Task, TaskManager]:
-        """建 root task 并推进 TaskManager。``task_manager`` 给了就用它（该 session 的
+        """建 root task 并绑定 TaskManager。``task_manager`` 给了就用它（该 session 的
         活 owner，单例），否则新建一个。"""
         task = Task(
             id=generate_id("tsk"),
@@ -438,11 +439,6 @@ class SessionRegistry:
         # `self._session.tenant_id if self._session else "default"`，晚注入会让 root
         # task 的 TaskCreated 落到 default 租户（总账 A5）。幂等，runtime 侧后续还会再调。
         task_manager.set_session(session)
-        # root task 的 user_prompt 与 SESSION_CREATED 是同一份内容，故 event 侧载荷
-        # 也是同一份——同样由调用方从原始 content 算好，不在这里重算（Task 3）。
-        await task_manager.push_task(
-            task, user_prompt_event_jsonable=user_prompt_event_jsonable,
-        )
         return task, task_manager
 
     async def _emit(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -21,22 +20,16 @@ from ctx_weft.protocols.content import (
     content_from_jsonable,
     content_to_jsonable,
     externalize_content,
+    retain_blob_refs,
 )
 from ctx_weft.protocols.events import EventOrigin, EventReadProjection, EventType
 from ctx_weft.protocols.llm import deserialize_call_config
+from ctx_weft.protocols.memory import seed_manifest_digest as digest
 from ctx_weft.protocols.runtime import (
     ForkCheckpointUnavailableError,
     MemorySeedConflictError,
     SessionForkResult,
 )
-
-
-def digest(value) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-        ).encode()
-    ).hexdigest()
 
 
 def identity(seed_id, label) -> str:
@@ -515,15 +508,19 @@ async def restore_seed(runtime, session_view):
                     blob_refs=list(mappings.values()),
                 )
             )
+        from ctx_weft.core.utils.content import collect_blob_refs
+
         try:
-            await memory.fold([], events, ctx)
+            refs = (ref for event in events for ref in collect_blob_refs(event))
+            async with retain_blob_refs(memory_blobs, refs):
+                await memory.fold([], events, ctx)
         except Exception:
             if await verify(await memory.read_records(ids, ctx)):
                 raise
         if await verify(await memory.read_records(ids, ctx)):
             raise RuntimeError("Seed memory write was not confirmed")
     if descriptor["applied_event_id"] is None:
-        # The envelope is stable across hot retries and process restarts.
+        # The seed operation remains stable across hot retries and process restarts.
         applied = new_event(
             EventType.AGENT_MEMORY_SEED_APPLIED,
             session_id=event.session_id,
@@ -534,9 +531,13 @@ async def restore_seed(runtime, session_view):
             causation_id=event.id,
             payload={k: payload[k] for k in ("seed_id", "manifest_hash", "record_count")},
         )
-        applied.id = identity(payload["seed_id"], "applied")
         await runtime.event_bus.emit_batch((applied,))
-        descriptor["applied_event_id"] = applied.id
+        committed = await runtime.event_store.read_last_of_type(
+            session_view.id, EventType.AGENT_MEMORY_SEED_APPLIED,
+        )
+        if committed is None or committed.event.payload != applied.payload:
+            raise MemorySeedConflictError("Seed acknowledgement was not confirmed")
+        descriptor["applied_event_id"] = committed.event.id
     runtime._memory_seed_ready[key] = memory
 
 
