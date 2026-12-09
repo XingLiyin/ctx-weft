@@ -130,9 +130,12 @@ class CommitGate:
 
     @staticmethod
     def operation_batch_id(events) -> str | None:
-        if len(events) != 1 or (field_name := _operation_field(events[0])) is None:
+        if len(events) != 1:
             return None
         event = events[0]
+        field_name = _operation_field(event)
+        if field_name is None:
+            return None
         operation_id = event.payload.get(field_name)
         if not isinstance(operation_id, str) or not operation_id:
             raise ValueError(f"{event.type} requires {field_name}")

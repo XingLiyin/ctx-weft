@@ -33,11 +33,15 @@ def test_manifest_resolves_package_and_module_imports(tmp_path):
     assert imports == sorted(set(imports))
 
 
-def test_compact_translates_with_release_cython_directives(tmp_path):
+@pytest.mark.parametrize(
+    "module_path", ["core/loop/steps/compact.py", "core/events/commit_gate.py"],
+)
+def test_module_translates_with_release_cython_directives(tmp_path, monkeypatch, module_path):
     cython = pytest.importorskip("Cython.Build")
-    source = script.parents[1] / "src/ctx_weft/core/loop/steps/compact.py"
+    source = script.parents[1] / "src" / "ctx_weft" / module_path
+    monkeypatch.chdir(source.parent)
     extensions = cython.cythonize(
-        str(source), build_dir=str(tmp_path), quiet=True,
+        source.name, build_dir=str(tmp_path), quiet=True,
         compiler_directives={
             "language_level": 3, "binding": True, "annotation_typing": False,
             "infer_types": False, "emit_code_comments": False,
