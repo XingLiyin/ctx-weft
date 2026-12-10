@@ -111,12 +111,13 @@ def _harness(tool, *, authorizer=None, sink=False):
                       event_store=store)
     cache = CapabilityCache()
     cache.put("a1", [tool._cap()])
-    providers = [tool]
+    spill_sink = None
     if sink:
         from ctx_weft.providers.capability_results import ResultsCapabilityProvider
-        providers.append(ResultsCapabilityProvider())
+        spill_sink = ResultsCapabilityProvider()
     gw = CapabilityGateway(
-        capability_cache=cache, capability_providers=providers, memory=mem, event_bus=bus,
+        capability_cache=cache, capability_providers=[tool], memory=mem, event_bus=bus,
+        spill_sink=spill_sink,
         provider_authorizers={"fx": authorizer} if authorizer else None)
     ctx.capability_gateway = gw
     return gw, store, state, ctx

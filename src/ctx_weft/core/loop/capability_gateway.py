@@ -393,6 +393,7 @@ class CapabilityGateway:
         wait_storage: Any = None,
         unstarted_tools: dict | None = None,
         interrupted_tools: set | None = None,
+        spill_sink: SpillSink | None = None,
     ) -> None:
         self._cache = capability_cache
         self._pending_results = pending_results if pending_results is not None else {}
@@ -425,13 +426,7 @@ class CapabilityGateway:
         self._spill_threshold = spill_threshold
         self._spill_preview_chars = spill_preview_chars
         self._spill_tail_chars = max(0, spill_tail_chars)
-        # 超长输出的去处只有一条：SpillSink（core 不碰文件系统、也不知道 workspace）。
-        # 宿主注册哪种实现决定能力上限——落盘的宿主自己读，可回读的（
-        # ResultsCapabilityProvider）模型能取回；都不注册则硬截断。
-        self._spill_sink: SpillSink | None = next(
-            (p for p in capability_providers if isinstance(p, SpillSink)),
-            None,
-        )
+        self._spill_sink = spill_sink
 
     async def invoke(
         self,

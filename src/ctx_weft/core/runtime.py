@@ -115,6 +115,7 @@ from ctx_weft.protocols.capability import (
     SessionScopedCapabilityProvider,
 )
 from ctx_weft.protocols.events import EventBus, PersistenceUnavailableError
+from ctx_weft.protocols.filesystem import SpillSink
 from ctx_weft.protocols.hitl import (
     HITL_OUTCOME_ACCEPTED,
     HITL_OUTCOME_CANCELLED,
@@ -626,6 +627,7 @@ class CtxWeftRuntime:
         event_store: "Any | None" = None,
         config: "RuntimeConfig | None" = None,
         snapshot_every_n: int = 0,
+        spill_sink: SpillSink | None = None,
     ) -> None:
         from ctx_weft.core.models.config import RuntimeConfig
         self._closing = False
@@ -633,6 +635,7 @@ class CtxWeftRuntime:
         self._commands = set()
         self._owned_tasks = set()
         self._config = config or RuntimeConfig()
+        self._spill_sink = spill_sink
         self._llm = llm  # fallback for backward compat / tests
         self.providers = providers or ProviderRegistry()
         # 默认实现只在 host 没给时才解析——避免「默认」从运行期选择退化成 import 期耦合。
@@ -5694,6 +5697,7 @@ class CtxWeftRuntime:
             event_bus=self._event_bus,
             provider_authorizers=self.providers.get_capability_authorizers(),
             rerun_authorizers=self.providers.get_capability_rerun_authorizers(),
+            spill_sink=self._spill_sink,
             spill_threshold=self._config.spill_threshold,
             spill_preview_chars=self._config.spill_preview_chars,
             spill_tail_chars=self._config.spill_tail_chars,

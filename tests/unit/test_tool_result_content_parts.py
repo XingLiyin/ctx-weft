@@ -116,9 +116,8 @@ def _state_ctx():
 def _gw(provider, mem, bus, *, spill=None, authorizer=None, spill_threshold=4000):
     cache = CapabilityCache()
     cache.put("agt_1", [provider._cap()])
-    providers = [provider] + ([spill] if spill is not None else [])
     return CapabilityGateway(
-        capability_cache=cache, capability_providers=providers,
+        capability_cache=cache, capability_providers=[provider], spill_sink=spill,
         memory=mem, event_bus=bus,
         default_authorizer=authorizer,
         spill_threshold=spill_threshold,

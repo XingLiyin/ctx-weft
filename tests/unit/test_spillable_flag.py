@@ -2,6 +2,9 @@
 from tests.model_testkit import model_snapshot
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from ctx_weft.providers.events import InProcessEventBus
 from ctx_weft.core.loop.capability_gateway import CapabilityGateway
@@ -46,7 +49,7 @@ class _Big(ToolCapabilityProvider):
         self._spillable = spillable
 
     def _cap(self):
-        return ToolCapability(id="mcp:b:dump", name="dump", description="d", spillable=self._spillable)
+        return ToolCapability(id=f"{self.name}:dump", name="dump", description="d", spillable=self._spillable)
 
     async def list(self, ctx): return [self._cap()]
     async def retrieve(self, ctx): return [self._cap()]
@@ -89,7 +92,7 @@ def _gw(provider, spill, mem):
     cache = CapabilityCache()
     cache.put("agt_1", [provider._cap()])
     return CapabilityGateway(
-        capability_cache=cache, capability_providers=[provider, spill],
+        capability_cache=cache, capability_providers=[provider], spill_sink=spill,
         memory=mem, event_bus=InProcessEventBus(), spill_threshold=8000,
     )
 
@@ -108,3 +111,40 @@ async def test_spillable_true_tool_is_spilled():
     res = await _gw(p, spy, mem).invoke("mcp__b__dump", {}, state, ctx)
     assert spy.called is True
     assert "truncated" in res.content and "/tmp/spilled.txt" in res.content
+
+
+@pytest.mark.parametrize("explicit_sink", [True, False])
+async def test_runtime_uses_only_its_configured_sink_for_all_tools(explicit_sink):
+    from ctx_weft import CtxWeftRuntime, ProviderRegistry
+    from ctx_weft.providers.capability_results import ResultsCapabilityProvider
+    from tests.integration.test_minimal_loop import InlineAgentTemplateProvider
+
+    providers = ProviderRegistry()
+    providers.register_capability(InlineAgentTemplateProvider())
+    registered_sink = ResultsCapabilityProvider()
+    registered_sink.spill = AsyncMock(return_value="registered provider spill")
+    providers.register_capability(registered_sink)
+    first, second = _Big(spillable=True), _Big(spillable=True)
+    second.name = "mcp:other"
+    providers.register_capability(first)
+    providers.register_capability(second)
+
+    mem, state, ctx = _state_ctx()
+    sink = _SpySpill()
+    runtime = CtxWeftRuntime(providers=providers, spill_sink=sink if explicit_sink else None)
+    try:
+        cache = runtime._capability_cache.for_context(ctx.provider_ctx)
+        cache.put(state.agent.id, [first._cap(), second._cap()])
+        gateway = runtime._build_gateway(mem, ctx.provider_ctx)
+        for name in ("mcp__b__dump", "mcp__other__dump"):
+            sink.called = False
+            result = await gateway.invoke(name, {}, state, ctx)
+            assert sink.called is explicit_sink
+            if explicit_sink:
+                assert "/tmp/spilled.txt" in result.content
+            else:
+                assert "NOT recoverable" in result.content
+    finally:
+        await runtime.close()
+
+    registered_sink.spill.assert_not_awaited()

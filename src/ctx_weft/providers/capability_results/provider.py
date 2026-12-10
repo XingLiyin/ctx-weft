@@ -4,11 +4,8 @@ core 对「工具输出超长怎么办」只有一个契约——`SpillSink.spil
 一个引用。本 provider 是它的一种实现：全文落进进程内 LRU，并额外提供
 `read_tool_output(invocation_id, offset | tail, limit)` 让模型按窗口取回来。
 
-宿主二选一（或都不选）：
-  - `FilesystemToolsProvider` —— 落盘成文件，宿主自己去读；模型取不回来。
-  - 本 provider —— 落进内存，**模型能通过工具取回**；进程退出即失。
-两者都靠 `isinstance(p, SpillSink)` 被 gateway 发现，注册一次即生效。**都不注册**则
-超长输出硬截断（与改造前无 sink 时同行为）。
+宿主用 `CtxWeftRuntime(spill_sink=...)` 指定运行时的 spill 实现。将本实例同时注册为
+capability provider，模型即可通过回读工具取回它存下的内容。内存中的全文随进程退出而丢失。
 
 刻意**不另立 ToolResultStore 协议**：那与 SpillSink 是同一职责（把全文存到别处）的
 第二套说法，只会让宿主面对两个语义重叠的注册点。「能不能回读」是**实现的能力**，
@@ -73,8 +70,7 @@ async def read_tool_output(
 class ResultsCapabilityProvider(ToolCapabilityProvider, SpillSink):
     """可回读的 SpillSink：`spill()` 收全文，`read_tool_output` 按窗口取回。
 
-    两个角色住在同一个对象里是有意的——只有存进去的那一方知道怎么取回来；拆成两个
-    注册点只会制造「注册了回读工具却没注册对应存储」这类错配。
+    同一个实例负责写入和回读。宿主将它传给运行时的 `spill_sink`，并注册其工具能力。
 
     ``store`` 默认 `InMemoryToolResultStore`（LRU 双上限）；宿主要跨进程回取就按同一
     形状注入自己的实现——那是**本实现的构造参数**，不是 core 的协议。

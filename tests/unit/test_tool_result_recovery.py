@@ -100,10 +100,7 @@ _SHARED_EVENT_STORE: dict = {}
 
 
 def _harness(provider, *, store=None, threshold=1000, sink=True):
-    """`sink=True` 注册一个可回读的 SpillSink（ResultsCapabilityProvider）。
-
-    core 只认 SpillSink——「能不能回读」由宿主注册哪种实现决定，不是 core 的协议分支。
-    """
+    """Configure a readable spill destination for the gateway."""
     bus = InProcessEventBus()
     # 事件库 + 提交门：重入判据来自 capability 事件流，所以夹具要跟生产同构。
     from ctx_weft.core.events.commit_gate import CommitGate
@@ -113,12 +110,10 @@ def _harness(provider, *, store=None, threshold=1000, sink=True):
     mem = InMemoryMemoryProvider()
     cache = CapabilityCache()
     cache.put("agt_1", [provider._cap()])
-    providers = [provider]
-    if sink:
-        providers.append(ResultsCapabilityProvider(store))
     gw = CapabilityGateway(
-        capability_cache=cache, capability_providers=providers,
+        capability_cache=cache, capability_providers=[provider],
         memory=mem, event_bus=bus, spill_threshold=threshold,
+        spill_sink=ResultsCapabilityProvider(store) if sink else None,
         spill_preview_chars=100, spill_tail_chars=120,
     )
     scope = MemoryAddress(session_id="s1", task_id="tsk_1", agent_id="agt_1")
