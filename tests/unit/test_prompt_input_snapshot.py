@@ -4,14 +4,16 @@ from tests.model_testkit import model_snapshot
 """Historical prompts use saved inputs, including folded memory and live tools."""
 import json
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from functools import partial
 from types import SimpleNamespace as NS
 
 import pytest
 
 from ctx_weft.core.assembler import ContextAssembler, ContextBlock, ContextRequest
 from ctx_weft.core.assembler.assembler import AssemblerDeps
+from ctx_weft.core.assembler import prompts
 from ctx_weft.core.loop.llm_gateway import prompt_event_inputs
 from ctx_weft.protocols import (
     ImagePart,
@@ -29,7 +31,7 @@ from ctx_weft.protocols.knowledge import KnowledgeDoc
 from ctx_weft.protocols.template import IdentityFacet
 from ctx_weft.providers.memory.in_memory import InMemoryMemoryProvider
 from ctx_weft.providers.memory.sql import open_sqlite_memory
-from tests.assembler_testkit import ListedCapabilities
+from tests.assembler_testkit import ListedCapabilities, compile_prompt
 
 ADDRESS = MemoryAddress(session_id="s", task_id="t", agent_id="a")
 CTX = ProviderContext(session_id="s")
@@ -95,6 +97,9 @@ async def assembled(memory, purpose="act", *, staged=False, counter=None):
         ContextBlock("topic", "blackboard:topic", "blackboard", record,
                      {"intent": "predecessor", "topic": "topic"}),
         ContextBlock("semantic", "long_memory", "summary", record, {"score": .8}),
+        ContextBlock("similar", "knowledge:similar_tasks", "reference",
+                     KnowledgeDoc("similar", "kb_get tasks/session/previous", 1, "similar_tasks"),
+                     {"source": "similar_tasks"}),
     ]
 
     class Source:
@@ -119,13 +124,23 @@ async def assembled(memory, purpose="act", *, staged=False, counter=None):
 
 
 @pytest.mark.parametrize("purpose", ["act", "observe", "compact", "recognize_intent"])
-async def test_roundtrip_after_fold_and_source_state_changes(memory, purpose):
+@pytest.mark.parametrize("locale", ["en", "zh"])
+async def test_roundtrip_after_fold_and_source_state_changes(memory, purpose, locale, monkeypatch):
+    monkeypatch.setattr(prompts, "render_purpose", partial(prompts.render_purpose, locale=locale))
     prompt, request, blocks = await assembled(memory, purpose)
     snapshot = prompt_event_inputs(prompt, prompt.messages)
     serialized = json.dumps(snapshot)
     assert BODY not in serialized
     assert "system" not in snapshot and "messages" not in snapshot and "extra" not in snapshot
     assert snapshot["task"]["user_prompt_memory_id"] == "input"
+    assert "tasks/session/previous" in serialized
+    messages = str(prompt.messages)
+    assert messages.count("kb_get tasks/session/previous") == int(purpose == "act")
+    assert "old knowledge" in messages
+    if purpose == "act":
+        assert (messages.index("## Current Task") < messages.index("## Capabilities")
+                < messages.index("kb_get tasks/session/previous") < messages.index("## Current Message")
+                < messages.index(BODY))
     request.task.title = "new title"
     request.task.outputs = "new output"
     request.extra["subtasks"][0]["title"] = "new child"
@@ -140,6 +155,31 @@ async def test_roundtrip_after_fold_and_source_state_changes(memory, purpose):
     assert restored.system == prompt.system
     assert restored.messages == prompt.messages
     assert restored.tools == prompt.tools
+
+
+async def test_act_keeps_resources_at_opening_and_labels_only_latest_request_current(memory):
+    _, request, blocks = await assembled(memory)
+    opening = blocks[0].value
+    for sequence, (role, body) in enumerate([("assistant", "initial reply"), ("user", "follow-up request")], start=2):
+        record = replace(opening, id=f"turn-{sequence}", type=None, role=role, content=body)
+        blocks.append(ContextBlock(record.id, "agent_recall", "history", record, {"sequence": sequence}))
+    first, reply, latest = compile_prompt(blocks, request).messages
+    assert (first.content.index("## Capabilities") < first.content.index("kb_get tasks/session/previous")
+            < first.content.index("## Opening Message") < first.content.index(BODY))
+    assert reply.role == "assistant" and reply.content == "initial reply"
+    assert "## Current Message\nfollow-up request" in latest.content
+    assert "## Current Message" not in first.content and "kb_get tasks/session/previous" not in latest.content
+
+
+async def test_fresh_task_resources_stay_with_its_request_after_previous_task_history(memory):
+    _, request, blocks = await assembled(memory)
+    request.task.id = "next-task"
+    request.task.user_prompt = "a new request"
+    request.task.user_prompt_in_memory = False
+    previous, current = compile_prompt(blocks, request).messages
+    assert "kb_get tasks/session/previous" not in previous.content and "## Capabilities" not in previous.content
+    assert (current.content.index("## Current Task") < current.content.index("## Capabilities")
+            < current.content.index("kb_get tasks/session/previous") < current.content.index("## Current Message\na new request"))
 
 
 async def test_unpersisted_inputs_and_react_messages_are_self_contained(memory):

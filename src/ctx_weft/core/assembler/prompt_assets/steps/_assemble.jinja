@@ -14,9 +14,10 @@ semantic facts; this file owns placement, order, priorities and required content
     fresh_ref=none, resume_ref=none, standalone_cap_ref=none, history=[]) %}
 {% do history_program.emit(prompt, history, task_history, history_trees, state, shared, expand=purpose == "compact") %}
 
+{% set fresh_act_input = purpose == "act" and not user_prompt_in_memory and ctx.user_prompt %}
 {% if not user_prompt_in_memory %}
   {% set state.fresh_ref = prompt.user(
-      shared.fresh(ctx), priority=0, required=true, merge=false,
+      ctx.user_prompt if fresh_act_input else shared.fresh(ctx), priority=0, required=true, merge=false,
       group="current-task"
   ) %}
   {% if state.fresh_ref %}
@@ -42,22 +43,46 @@ semantic facts; this file owns placement, order, priorities and required content
 {% endif %}
 
 {% set directive_ref = state.anchor_ref or state.last_user_ref if purpose == "act" else state.first_user_ref %}
-{% set cap_ref = state.anchor_ref or state.last_user_ref if ctx.capability_sections else none %}
+{% set source_ref = state.anchor_ref or state.last_user_ref %}
+{% set resource_ref = state.fresh_ref if fresh_act_input else source_ref %}
+{% set cap_ref = resource_ref if ctx.capability_sections else none %}
+{% set similar_tasks = source_blocks | selectattr("kind", "equalto", "reference")
+    | selectattr("metadata.source", "defined") | selectattr("metadata.source", "equalto", "similar_tasks") | list %}
 
+{# Generated user turns use the same decoration order as stored turns. #}
+{% for ref in [state.fresh_ref, state.resume_ref] if ref %}
+  {% do state.history.append(dict(ref=ref, current_prompt=true, priority=0)) %}
+{% endfor %}
 {% for item in state.history %}
+  {% set base_priority = 0 if item.current_prompt else item.priority %}
   {% set base_slots = [] %}
-  {% if user_prompt_in_memory and item.ref == state.anchor_ref %}
-    {% do base_slots.append("context") %}
-    {% if state.anchor_ref != state.latest_ref %}{% do base_slots.append("opening") %}{% endif %}
+  {% set fresh_input = fresh_act_input and item.ref == state.fresh_ref %}
+  {% if fresh_input or (user_prompt_in_memory and item.ref == state.anchor_ref) %}
+    {% if purpose == "act" %}
+      {% do prompt.before(item.ref, shared.before(item, ["context"], ctx),
+          priority=base_priority, required=item.current_prompt) %}
+    {% else %}
+      {% do base_slots.append("context") %}
+    {% endif %}
+    {% if not fresh_input and state.anchor_ref != state.latest_ref %}{% do base_slots.append("opening") %}{% endif %}
   {% endif %}
-  {% if user_prompt_in_memory and item.ref == state.latest_ref %}{% do base_slots.append("input") %}{% endif %}
+  {% if fresh_input or (user_prompt_in_memory and item.ref == state.latest_ref) %}{% do base_slots.append("input") %}{% endif %}
+  {% if purpose == "act" and item.ref == resource_ref %}
+    {% if cap_ref %}
+      {% do prompt.before(item.ref, shared.capabilities(ctx.capability_sections) ~ "\n\n",
+          priority=capabilities_priority) %}
+    {% endif %}
+    {% for source in similar_tasks %}
+      {% do prompt.before(item.ref, source.content ~ "\n\n", priority=7,
+          group=source.group, timestamp=source.timestamp) %}
+    {% endfor %}
+  {% endif %}
   {% if item.ref == directive_ref and purpose != "act" %}
     {% set directive_slots = ["directive_before"] %}
     {% do prompt.before(
         item.ref, shared.before(item, directive_slots, ctx), priority=directive_priority
     ) %}
   {% endif %}
-  {% set base_priority = 0 if item.current_prompt else item.priority %}
   {% do prompt.before(
       item.ref, shared.before(item, base_slots, ctx),
       priority=base_priority, required=item.current_prompt
@@ -72,7 +97,7 @@ semantic facts; this file owns placement, order, priorities and required content
         item.ref, shared.after(item, directive_slots, ctx), priority=directive_priority
     ) %}
   {% endif %}
-  {% if item.ref == cap_ref %}
+  {% if purpose != "act" and item.ref == cap_ref %}
     {% set resource_slots = ["resources"] %}
     {% do prompt.after(
         item.ref, shared.after(item, resource_slots, ctx), priority=capabilities_priority
@@ -80,37 +105,19 @@ semantic facts; this file owns placement, order, priorities and required content
   {% endif %}
 {% endfor %}
 
-{% for generated_ref in [state.fresh_ref, state.resume_ref] if generated_ref %}
-  {% if generated_ref == directive_ref %}
-    {% set directive_slots = ["directive_after" if purpose == "act" else "directive_before"] %}
-    {% do prompt.before(
-        generated_ref, shared.before(none, directive_slots, ctx), priority=directive_priority
-    ) %}
-    {% do prompt.after(
-        generated_ref, shared.after(none, directive_slots, ctx), priority=directive_priority
-    ) %}
-  {% endif %}
-  {% if generated_ref == cap_ref %}
-    {% set resource_slots = ["resources"] %}
-    {% do prompt.after(
-        generated_ref, shared.after(none, resource_slots, ctx), priority=capabilities_priority
-    ) %}
-  {% endif %}
-{% endfor %}
-
 {# Generic recalled context stays as source data until this purpose program chooses
    its placement. Every source block remains independently trimmable. #}
-{% set source_ref = state.anchor_ref or state.last_user_ref %}
-{% for source in source_blocks %}
+{% for source in source_blocks if source not in similar_tasks %}
+  {% set content = shared.context_block(source) %}
   {% if source_ref %}
     {% do prompt.after(
-        source_ref, "\n\n" ~ shared.context_block(source),
+        source_ref, "\n\n" ~ content,
         priority=3 if source.kind == "blackboard" else 7,
         group=source.group, timestamp=source.timestamp
     ) %}
   {% else %}
     {% set emitted = prompt.user(
-        shared.context_block(source), priority=3 if source.kind == "blackboard" else 7,
+        content, priority=3 if source.kind == "blackboard" else 7,
         merge=false, group=source.group
     ) %}
     {% if emitted %}
@@ -134,6 +141,12 @@ semantic facts; this file owns placement, order, priorities and required content
   {% endif %}
 {% endif %}
 
+{% if purpose == "act" and not resource_ref %}
+  {% for source in similar_tasks %}
+    {% set ref = prompt.user(source.content, priority=7, merge=false, group=source.group) %}
+    {% if ref %}{% set state.last_ref = ref %}{% endif %}
+  {% endfor %}
+{% endif %}
 {% do ctx.update({"needs_pointer": cap_ref is not none and cap_ref != state.last_ref}) %}
 
 {% if purpose == "act" %}

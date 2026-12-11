@@ -56,6 +56,21 @@ def test_actor_gets_tool_instructions_without_a_guidance_block(locale, grouped):
 
 
 @pytest.mark.parametrize("locale", ("en", "zh"))
+def test_fresh_actor_reads_resources_before_the_current_message(locale):
+    similar = "Previous task " + "excerpt " * 300
+    text, builder = render(locale, "act", tool_names=("ask_user",), knowledge=[{
+        "kind": "reference", "id": "previous", "position": 1, "metadata": {"source": "similar_tasks"},
+        "document": {"content": similar},
+    }])
+    assert (text.index("## Current Task") < text.index("## Capabilities") < text.index(similar)
+            < text.index("## Current Message") < text.index("do the work"))
+    budget = builder.build(100_000).token_count - 100
+    trimmed, = builder.build(budget).messages
+    assert "Previous task" not in trimmed.content
+    assert "## Capabilities" in trimmed.content and "## Current Message\ndo the work" in trimmed.content
+
+
+@pytest.mark.parametrize("locale", ("en", "zh"))
 def test_actor_does_not_teach_unavailable_control_tools(locale):
     text, _ = render(locale, "act", tool_names=("ask_user",))
     assert "`questions`" in text
