@@ -138,7 +138,7 @@ class PromptContext:
         elif block.kind == "capabilities":
             from ctx_weft.core.assembler.sources.capability import capability_ref
 
-            self.capabilities.append(capability_ref(value, block.metadata.get("provider_name")))
+            self.capabilities.append(capability_ref(value))
             item["definition"] = json_value(value)
             self._capability_blocks.append(item)
         elif block.kind == "directive":

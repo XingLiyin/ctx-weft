@@ -13,7 +13,7 @@ from ctx_weft.protocols.capability import ToolCapability
 
 
 def _cap(cid: str, name: str) -> ToolCapability:
-    return ToolCapability(id=cid, name=name, description="d")
+    return ToolCapability(provider=cid.rsplit(":", 1)[0], id=cid, name=name, description="d")
 
 
 def test_two_mcp_tools_same_bare_name_coexist() -> None:

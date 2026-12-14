@@ -27,7 +27,7 @@ def test_imports():
         content="hello",
         timestamp=datetime.now(UTC),
     )
-    cap = Capability(id="builtin:echo", name="echo", kind="tool", purposes=["act"])
+    cap = Capability(provider="builtin", id="builtin:echo", name="echo", kind="tool", purposes=["act"])
 
     assert event.type == MemoryEventType.USER_PROMPT
     assert cap.purposes == ["act"]

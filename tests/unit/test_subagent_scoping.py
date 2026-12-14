@@ -21,8 +21,8 @@ class _CatalogProvider(AgentCapabilityProvider):
 
     async def list(self, ctx):
         return [
-            AgentCapability(id="agent:planner", name="planner", template_name="planner"),
-            AgentCapability(id="agent:default", name="default", template_name="default"),
+            AgentCapability(provider="agent", id="agent:planner", name="planner", template_name="planner"),
+            AgentCapability(provider="agent", id="agent:default", name="default", template_name="default"),
         ]
 
     async def get_template(self, template_id, version, ctx):

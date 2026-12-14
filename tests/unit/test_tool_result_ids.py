@@ -109,7 +109,7 @@ async def test_bare_wire_ids_get_distinct_records_and_are_not_reconcluded():
     class T(ToolCapabilityProvider):
         name = "fx"
         def _cap(self):
-            return ToolCapability(id="fx:act", name="act", description="d", side_effects=True)
+            return ToolCapability(provider="fx", id="fx:act", name="act", description="d", side_effects=True)
         async def list(self, ctx): return [self._cap()]
         async def retrieve(self, ctx): return [self._cap()]
         async def describe(self, ctx): return CapabilityProviderInfo(name=self.name)

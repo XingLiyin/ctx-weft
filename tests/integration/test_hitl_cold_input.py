@@ -70,6 +70,7 @@ async def test_cold_input_reconcile_writes_tool_result() -> None:
     # ── CapabilityCache: seed the control tool capability ────────────────────────
     # The gateway looks up capability by tool name → ToolCapability → finds provider by cap.id prefix
     cap = ToolCapability(
+        provider=PROVIDER_NAME,
         id=f"{PROVIDER_NAME}:ask_user",
         name="ask_user",
         kind="tool",

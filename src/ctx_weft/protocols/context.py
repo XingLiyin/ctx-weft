@@ -48,3 +48,4 @@ class ProviderContext:
     timestamp: datetime | None = None  # None 时 provider 自填 now
     skill_name: str = ""  # 供 SkillExecutorCapabilityProvider 读取
     extra: dict[str, Any] = field(default_factory=dict)
+    binding_revision: str = ""  # execution version of the selected tool, set by gateway

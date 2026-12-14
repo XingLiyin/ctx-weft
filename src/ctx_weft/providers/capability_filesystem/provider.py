@@ -665,7 +665,10 @@ class FilesystemToolsProvider(ToolCapabilityProvider, SpillSink,
     # ── CapabilityProvider 接口 ───────────────────────────────────────────────
 
     async def list(self, ctx: ProviderContext) -> list[Capability]:
-        return list(_FS_TOOLS.values())
+        return [
+            dataclasses.replace(cap, provider=self.name, qualified_name=self.qualify(cap))
+            for cap in _FS_TOOLS.values()
+        ]
 
     def invoke(
         self,

@@ -27,6 +27,6 @@ def test_none_is_empty_string():
 def test_capability_description_none_normalized_to_empty():
     # 根因：dataclass 声明 description: str = ""；传入 None 应归一为 ""，
     # 使任何 provider 构造出的 Capability 都不把 None 泄进 ContextBlock.content。
-    assert Capability(id="x:y", name="y", kind="tool", description=None).description == ""
-    assert AgentCapability(id="agent:planner", name="planner",
+    assert Capability(provider="x", id="x:y", name="y", kind="tool", description=None).description == ""
+    assert AgentCapability(provider="agent", id="agent:planner", name="planner",
                            template_name="planner", description=None).description == ""

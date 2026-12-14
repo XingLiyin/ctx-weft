@@ -153,7 +153,7 @@ async def test_all_four_entries_reuse_one_collector_and_preserve_deltas(
         else:
             task.title = ""
             state.extra["bound_capabilities"] = [
-                ToolCapability(id="metadata", name="metadata", purposes=["recognize_intent"])
+                ToolCapability(provider="control", id="metadata", name="metadata", purposes=["recognize_intent"])
             ]
             await RecognizeIntentStep().execute(state, ctx)
         assert adapter.requests == 1 + retry

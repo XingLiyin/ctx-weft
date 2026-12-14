@@ -16,14 +16,14 @@ async def _blocks(cap):
 
 
 async def test_skill_block_name_qualified() -> None:
-    cap = SkillCapability(id="local_skill:pdf-tools", name="pdf-tools", description="d")
+    cap = SkillCapability(provider="local_skill", id="local_skill:pdf-tools", name="pdf-tools", description="d")
     block = (await _blocks(cap))[0]
     assert block.metadata["capability_name"] == "local_skill__pdf-tools"
     assert block.metadata["capability_kind"] == "skill"
 
 
 async def test_agent_block_name_qualified() -> None:
-    cap = AgentCapability(id="agent:planner", name="planner", template_name="planner",
+    cap = AgentCapability(provider="agent", id="agent:planner", name="planner", template_name="planner",
                           description="d")
     block = (await _blocks(cap))[0]
     assert block.metadata["capability_name"] == "agent__planner"
@@ -37,7 +37,7 @@ async def _blocks_for(cap, purpose):
 
 async def test_source_returns_skill_raw_for_every_purpose() -> None:
     """Source 只收集；purpose 过滤属于最终编译。"""
-    cap = SkillCapability(id="local_skill:pdf-tools", name="pdf-tools", description="d")
+    cap = SkillCapability(provider="local_skill", id="local_skill:pdf-tools", name="pdf-tools", description="d")
     assert await _blocks_for(cap, "act")
     for purpose in ("observe", "compact", "recognize_intent"):
         block = (await _blocks_for(cap, purpose))[0]
@@ -45,7 +45,7 @@ async def test_source_returns_skill_raw_for_every_purpose() -> None:
 
 
 async def test_source_returns_agent_raw_for_every_purpose() -> None:
-    cap = AgentCapability(id="agent:planner", name="planner", template_name="planner",
+    cap = AgentCapability(provider="agent", id="agent:planner", name="planner", template_name="planner",
                           description="d")
     assert await _blocks_for(cap, "act")
     for purpose in ("observe", "compact", "recognize_intent"):
@@ -54,7 +54,7 @@ async def test_source_returns_agent_raw_for_every_purpose() -> None:
 
 
 async def test_jinja_compile_honors_capability_purposes() -> None:
-    cap = SkillCapability(id="local_skill:reviewer", name="reviewer", description="d",
+    cap = SkillCapability(provider="local_skill", id="local_skill:reviewer", name="reviewer", description="d",
                           purposes=["act", "observe"])
     blocks = await _blocks_for(cap, "compact")
 

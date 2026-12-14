@@ -42,7 +42,7 @@ def _task():
 
 
 def _cap(cid: str = "test:echo", name: str = "echo") -> ToolCapability:
-    return ToolCapability(id=cid, name=name, description="Echo back the input.")
+    return ToolCapability(provider=cid.rsplit(":", 1)[0], id=cid, name=name, description="Echo back the input.")
 
 
 def _ctx(template_id: str = "tmpl_a") -> ProviderContext:
@@ -233,9 +233,9 @@ async def test_get_authorizer_resolution_order() -> None:
         provider_authorizers={"test:echo": exact, "test": prefix},
         default_authorizer=default,
     )
-    assert gw._get_authorizer("test:echo") is exact        # 完整 id 优先
-    assert gw._get_authorizer("test:other") is prefix      # 回落到 provider 前缀
-    assert gw._get_authorizer("foo:bar") is default        # 都不命中 → default
+    assert gw._get_authorizer("test:echo", "test") is exact        # 完整 id 优先
+    assert gw._get_authorizer("test:other", "test") is prefix      # 回落到 provider 前缀
+    assert gw._get_authorizer("foo:bar", "foo") is default        # 都不命中 → default
 
 
 # ── 5. _sanitize 脱敏 ─────────────────────────────────────────────────────────────

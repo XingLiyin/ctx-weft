@@ -32,7 +32,7 @@ def _llm_tool(name: str) -> LLMTool:
 
 
 def _cap(cid: str) -> ToolCapability:
-    return ToolCapability(id=cid, name=cid.rsplit(":", 1)[-1], description="d",
+    return ToolCapability(provider=cid.rsplit(":", 1)[0], id=cid, name=cid.rsplit(":", 1)[-1], description="d",
                           input_schema={}, purposes=["act"])
 
 

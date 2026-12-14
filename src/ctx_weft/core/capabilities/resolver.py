@@ -82,32 +82,41 @@ class CapabilityResolver:
                     ref.capability_id, template.id,
                 )
                 continue
-            required_caps.append(cap)
+            if cap.requires_retrieval:
+                continue
+            if not any(c.id == cap.id for c in required_caps):
+                required_caps.append(cap)
 
         # ── 2. 用 ctx 召回相关 capability ────────────────────────────────────
         retrieved: list[Capability] = []
         for provider in providers:
             try:
-                retrieved.extend(await provider.retrieve(ctx))
+                candidates = await provider.retrieve(ctx)
             except Exception:
                 logger.exception(
                     "CapabilityResolver: provider '%s'.retrieve() failed", provider.name
                 )
+                continue
+            for cap in candidates:
+                cap.validate_for(provider.name)
+                retrieved.append(cap)
 
         # 合并：required 优先，retrieved 去重追加（跳过非 optional 的声明 ref）
-        seen: set[str] = {c.id for c in required_caps}
+        seen = {c.id: c.provider for c in required_caps}
         bound = list(required_caps)
         for cap in retrieved:
             if cap.id in seen:
+                if seen[cap.id] != cap.provider:
+                    raise ValueError(f"Conflicting providers for capability {cap.id!r}")
                 continue
             ref = refs_by_id.get(cap.id)
-            if ref is not None and ref.mode != "optional":
+            if ref is not None and ref.mode != "optional" and not cap.requires_retrieval:
                 continue
-            seen.add(cap.id)
+            seen[cap.id] = cap.provider
             bound.append(cap)
 
         # ── 3. 删除 forbidden capability ─────────────────────────────────────
-        bound = [c for c in bound if c.id not in forbidden_ids]
+        bound = [c for c in bound if not c.matches_policy(forbidden_ids)]
 
         return bound
 
@@ -117,13 +126,20 @@ class CapabilityResolver:
         providers: list[CapabilityProvider],
         ctx: ProviderContext,
     ) -> Capability | None:
+        match = None
         for provider in providers:
             try:
-                for cap in await provider.list(ctx):
-                    if cap.id == capability_id:
-                        return cap
+                caps = await provider.list(ctx)
             except Exception:
                 logger.exception(
                     "CapabilityResolver: provider '%s'.list() failed", provider.name
                 )
-        return None
+                continue
+            for cap in caps:
+                if capability_id != cap.id and capability_id not in cap.template_aliases:
+                    continue
+                if match is not None:
+                    raise ValueError(f"Ambiguous required capability {capability_id!r}")
+                cap.validate_for(provider.name)
+                match = cap
+        return match

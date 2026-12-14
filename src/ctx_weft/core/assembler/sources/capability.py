@@ -21,7 +21,6 @@ from ctx_weft.protocols.capability import (
     Capability,
     SkillCapability,
     ToolCapability,
-    qualify,
 )
 from ctx_weft.protocols.llm import LLMTool
 
@@ -32,8 +31,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def capability_ref(capability: Capability, provider: str | None = None) -> dict[str, str]:
-    return {"provider": provider or capability.id.rsplit(":", 1)[0], "id": capability.id}
+def capability_ref(capability: Capability) -> dict[str, str]:
+    return {"provider": capability.provider, "id": capability.id}
 
 
 async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
@@ -45,10 +44,25 @@ async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
         if provider is None:
             return {}, "Provider is not registered"
         try:
-            return {cap.id: cap for cap in await provider.list(deps.provider_ctx)}, None
+            if getattr(provider, "name", name) != name:
+                raise ValueError(f"Provider registration mismatch for {name!r}")
+            caps = await provider.list(deps.provider_ctx)
+            wanted = {ref["id"] for ref in refs if ref["provider"] == name}
+            found = {}
+            for cap in caps:
+                if cap.id in wanted:
+                    if cap.id in found:
+                        raise ValueError(f"Ambiguous capability {cap.id!r}")
+                    cap.validate_for(name)
+                    found[cap.id] = cap
+            return found, None
         except Exception as exc:
             return {}, f"provider.list() failed: {exc}"
 
+    cache = getattr(deps, "capability_cache", None)
+    ctx = deps.provider_ctx
+    bound = {(c.provider, c.id): c for c in cache.available(ctx.agent_id, getattr(ctx, "task_id", ""))} \
+        if cache is not None and getattr(ctx, "agent_id", None) else {}
     results = await asyncio.gather(*(listed(n) for n in provider_names))
     listings = dict(zip(provider_names, results, strict=True))
     resolved, errors = {}, []
@@ -61,6 +75,10 @@ async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
         seen.add(key)
         capabilities, error = listings[name]
         cap = capabilities.get(cid)
+        original = bound.get(key)
+        if cap is not None and original is not None and (
+                cap.binding_revision != original.binding_revision or cap.qualified_name != original.qualified_name):
+            cap, error = None, "Capability binding changed since selection"
         if cap is not None:
             resolved[key] = cap
             continue
@@ -105,7 +123,7 @@ def build_llm_tools(caps: list[Capability], purpose: str, *, terminal_only: bool
     for cap in caps:
         definition = cap if isinstance(cap, dict) else vars(cap)
         if definition.get("kind") == "tool" and purpose in definition.get("purposes", []):
-            tools.append(LLMTool(name=qualify(definition["id"]),
+            tools.append(LLMTool(name=definition["qualified_name"],
                                  description=definition["description"],
                                  input_schema=definition["input_schema"]))
 
@@ -162,17 +180,15 @@ class CapabilitySource:
         # ── kind="tool" → LLMTool ────────────────────────────────────────────
         # provider_name → description（live：MCP connect 后才有；deps 持有 provider 对象）
         descriptions = await provider_descriptions(
-            [cap.id.rsplit(":", 1)[0] for cap in capabilities], deps)
+            [cap.provider for cap in capabilities], deps)
 
-        def _provider_meta(cap_id: str) -> tuple[str, str]:
-            # provider 名 = cap.id 去掉末段（mcp:github:create_issue → mcp:github，
-            # local_skill:pdf → local_skill），与 provider.name 对齐；描述 live 读取。
-            pname = cap_id.rsplit(":", 1)[0]
+        def _provider_meta(cap: Capability) -> tuple[str, str]:
+            pname = cap.provider
             return pname, descriptions.get(pname, "")
 
         for cap in tools:
-            qname = qualify(cap.id)
-            provider_name, provider_description = _provider_meta(cap.id)
+            qname = cap.qualified_name
+            provider_name, provider_description = _provider_meta(cap)
             yield ContextBlock(
                 id=generate_id("blk"),
                 source="capability",
@@ -191,14 +207,14 @@ class CapabilitySource:
 
         # ── kind="skill" → 每个 skill 独立 block，由 composer 聚合成列表 ──────
         for cap in skills:
-            provider_name, provider_description = _provider_meta(cap.id)
+            provider_name, provider_description = _provider_meta(cap)
             yield ContextBlock(
                 id=generate_id("blk"),
                 source="capability",
                 kind="capabilities",
                 metadata={
                     "capability_id": cap.id,
-                    "capability_name": qualify(cap.id),
+                    "capability_name": cap.qualified_name,
                     "capability_kind": "skill",
                     "provider_name": provider_name,
                     "provider_description": provider_description,
@@ -207,14 +223,14 @@ class CapabilitySource:
             )
 
         for cap in agents:
-            provider_name, provider_description = _provider_meta(cap.id)
+            provider_name, provider_description = _provider_meta(cap)
             yield ContextBlock(
                 id=generate_id("blk"),
                 source="capability",
                 kind="capabilities",
                 metadata={
                     "capability_id": cap.id,
-                    "capability_name": qualify(cap.id),
+                    "capability_name": cap.qualified_name,
                     "capability_kind": "agent",
                     "provider_name": provider_name,
                     "provider_description": provider_description,

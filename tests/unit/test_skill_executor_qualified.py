@@ -22,7 +22,7 @@ class _FakeSkillProvider(SkillCapabilityProvider):
         self.list_files_called_with: str | None = None
 
     async def list(self, ctx) -> list[Capability]:
-        return [SkillCapability(id="local_skill:pdf", name="pdf", description="d")]
+        return [SkillCapability(provider="local_skill", id="local_skill:pdf", name="pdf", description="d")]
 
     async def describe(self, ctx) -> CapabilityProviderInfo:
         return CapabilityProviderInfo(name=self.name, capability_count=1)
@@ -143,7 +143,7 @@ class _ContextualProvider(_FakeSkillProvider):
         import asyncio
         await asyncio.sleep(0)
         name = self.names.get(ctx.session_id)
-        return [SkillCapability(id=f"local_skill:{name}", name=name)] if name else []
+        return [SkillCapability(provider="local_skill", id=f"local_skill:{name}", name=name)] if name else []
 
     async def list_files(self, skill_name, pattern, limit, ctx):
         self.calls.append((skill_name, ctx))

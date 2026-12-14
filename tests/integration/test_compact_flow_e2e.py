@@ -68,6 +68,7 @@ class _NoopToolProvider(ToolCapabilityProvider):
 
     def capability(self) -> ToolCapability:
         return ToolCapability(
+            provider=self.name,
             id=_NOOP_ID, name="noop", description="Do nothing.",
             input_schema={"type": "object", "properties": {}},
             side_effects=False, spillable=False,

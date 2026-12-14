@@ -105,7 +105,7 @@ class _Ping(ToolCapabilityProvider):
     name = "echo"
 
     def _cap(self):
-        return ToolCapability(id="echo:ping", name="ping", description="d")
+        return ToolCapability(provider="echo", id="echo:ping", name="ping", description="d")
 
     async def list(self, ctx): return [self._cap()]
     async def retrieve(self, ctx): return [self._cap()]

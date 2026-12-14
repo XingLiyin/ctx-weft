@@ -32,7 +32,7 @@ class _Echo(ToolCapabilityProvider):
         self.invoked_with: str | None = None
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id="mcp:a:search", name="search", description="s")
+        return ToolCapability(provider="mcp:a", id="mcp:a:search", name="search", description="s")
 
     async def list(self, ctx): return [self._cap()]
     async def retrieve(self, ctx): return [self._cap()]

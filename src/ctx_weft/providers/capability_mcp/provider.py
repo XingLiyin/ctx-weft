@@ -16,13 +16,16 @@ stdio_client / streamablehttp_client），不再自行实现 JSON-RPC / SSE。
 
 from __future__ import annotations
 
+import dataclasses
 import asyncio
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import timedelta
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 
 from ctx_weft.protocols.capability import (
@@ -290,7 +293,22 @@ class MCPCapabilityProvider(ToolCapabilityProvider):
 
     # ── ToolCapabilityProvider 接口 ────────────────────────────────────────
 
+    def qualify(self, capability: Capability) -> str:
+        """Keep the full MCP tool name for execution, even when its wire name needs shortening."""
+        name = super().qualify(capability)
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) and ":" not in capability.name:
+            return name
+        prefix = re.sub(r"[^A-Za-z0-9_-]", "_", name)[:51]
+        return f"{prefix}_{sha256(capability.id.encode()).hexdigest()[:12]}"
+
     async def list(self, ctx: ProviderContext) -> list[Capability]:
+        # Cache discovery only. The owner and wire name belong to this provider's listing.
+        return [
+            dataclasses.replace(cap, provider=self.name, qualified_name=self.qualify(cap))
+            for cap in await self._discover_tools()
+        ]
+
+    async def _discover_tools(self) -> list[Capability]:
         if self._capabilities_cache is not None:
             return self._capabilities_cache
         await self._ensure_connected()
@@ -300,9 +318,10 @@ class MCPCapabilityProvider(ToolCapabilityProvider):
             tools = await self._list_tools_all()
             caps: list[Capability] = []
             for t in tools:
-                cap_id = f"mcp:{self._cfg.name}:{t.name}"
+                cap_id = f"{self.name}:{t.name}"
                 purposes = self._cfg.capability_purpose_override.get(t.name, self._cfg.default_purposes)
                 caps.append(ToolCapability(
+                    provider=self.name,
                     id=cap_id, name=t.name, kind="tool",
                     purposes=purposes,  # type: ignore[arg-type]
                     description=t.description or "",
@@ -331,6 +350,12 @@ class MCPCapabilityProvider(ToolCapabilityProvider):
         return self._invoke_impl(capability_id, arguments)
 
     async def _invoke_impl(self, capability_id: str, arguments: dict[str, Any]) -> AsyncIterator[CapabilityEvent]:
+        prefix = self.name + ":"
+        if not capability_id.startswith(prefix) or len(capability_id) == len(prefix):
+            yield CapabilityEvent(kind="error", payload={
+                "code": "UNKNOWN_CAPABILITY", "message": "Unknown MCP capability",
+            })
+            return
         await self._ensure_connected()
         if self._session is None:
             yield CapabilityEvent(kind="error", payload={
@@ -338,7 +363,7 @@ class MCPCapabilityProvider(ToolCapabilityProvider):
                 "message": f"MCP server '{self._cfg.name}' is not connected (status={self.connection_status})",
             })
             return
-        tool_name = capability_id.rsplit(":", 1)[-1]
+        tool_name = capability_id.removeprefix(prefix)
         try:
             result = await asyncio.wait_for(
                 self._session.call_tool(tool_name, arguments=arguments),

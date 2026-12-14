@@ -71,6 +71,7 @@ def _env():
                           reply_intake=ReplyIntake(_PassthroughNormalizer()))
     cache = CapabilityCache()
     cache.put(_AGENT_ID, [ToolCapability(
+        provider=PROVIDER_NAME,
         id=f"{PROVIDER_NAME}:ask_user", name="ask_user", kind="tool",
         description="Ask the user.")])
     gw = CapabilityGateway(

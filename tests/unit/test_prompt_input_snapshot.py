@@ -49,10 +49,10 @@ async def memory(request, tmp_path):
 
 
 def prompt_providers():
-    tool = ToolCapability(id="test:read", name="read", description="old tool description",
+    tool = ToolCapability(provider="test", id="test:read", name="read", description="old tool description",
                           purposes=["act", "observe", "recognize_intent"],
                           input_schema={"type": "object", "properties": {"path": {"type": "string"}}})
-    skill = SkillCapability(id="test:skill", name="skill", description="old skill")
+    skill = SkillCapability(provider="test", id="test:skill", name="skill", description="old skill")
     return {"test": ListedCapabilities([tool, skill], description="old provider", definitions={
         "skill": SkillDefinition("test:skill", "skill", "old skill instructions")})}
 
@@ -68,10 +68,10 @@ async def assembled(memory, purpose="act", *, staged=False, counter=None):
                         role="user", metadata={"task_id": "t"})
     await memory.ingest(event, CTX)
     record = (await memory.read_records(["input"], CTX))[0]
-    tool = ToolCapability(id="test:read", name="read", description="old tool description",
+    tool = ToolCapability(provider="test", id="test:read", name="read", description="old tool description",
                           purposes=["act", "observe", "recognize_intent"],
                           input_schema={"type": "object", "properties": {"path": {"type": "string"}}})
-    skill = SkillCapability(id="test:skill", name="skill", description="old skill")
+    skill = SkillCapability(provider="test", id="test:skill", name="skill", description="old skill")
     template = NS(id="agent:example", identity={
         name: IdentityFacet(f"role for {name}")
         for name in ("act", "observe", "compact", "recognize_intent")
@@ -100,6 +100,8 @@ async def assembled(memory, purpose="act", *, staged=False, counter=None):
         ContextBlock("similar", "knowledge:similar_tasks", "reference",
                      KnowledgeDoc("similar", "kb_get tasks/session/previous", 1, "similar_tasks"),
                      {"source": "similar_tasks"}),
+        ContextBlock("project", "blackboard:project", "background",
+                     replace(record, id="", content="workspace revision one"), {"intent": "long_term_background"}),
     ]
 
     class Source:
@@ -137,9 +139,16 @@ async def test_roundtrip_after_fold_and_source_state_changes(memory, purpose, lo
     messages = str(prompt.messages)
     assert messages.count("kb_get tasks/session/previous") == int(purpose == "act")
     assert "old knowledge" in messages
+    assert "workspace revision" not in prompt.system
+    assert messages.count("workspace revision one") == 1
+    similar = "kb_get tasks/session/previous\n\n" if purpose == "act" else ""
+    assert any(m.role == "user" and f"workspace revision one\n\n{similar}## Current Task\n" in m.content
+               and f"old description\n\n## Current Message\n{BODY}" in m.content
+               for m in prompt.messages)
     if purpose == "act":
-        assert (messages.index("## Current Task") < messages.index("## Capabilities")
-                < messages.index("kb_get tasks/session/previous") < messages.index("## Current Message")
+        assert (messages.index("## Capabilities") < messages.index("## Project Background")
+                < messages.index("kb_get tasks/session/previous") < messages.index("## Current Task")
+                < messages.index("## Current Message")
                 < messages.index(BODY))
     request.task.title = "new title"
     request.task.outputs = "new output"
@@ -149,6 +158,7 @@ async def test_roundtrip_after_fold_and_source_state_changes(memory, purpose, lo
     blocks[3].value.instructions = "new instructions"
     blocks[4].value["guidance"]["review_note"] = "new next step"
     blocks[5].value.content = "new knowledge"
+    blocks[-1].value.content = "workspace revision two"
     await memory.fold(["input"], [], CTX)
     restored = await compile_event(json.loads(serialized), memory=memory, ctx=CTX,
                                     template=request.template)
@@ -157,18 +167,22 @@ async def test_roundtrip_after_fold_and_source_state_changes(memory, purpose, lo
     assert restored.tools == prompt.tools
 
 
-async def test_act_keeps_resources_at_opening_and_labels_only_latest_request_current(memory):
+async def test_act_keeps_task_and_capabilities_at_opening_and_recall_with_latest_request(memory):
     _, request, blocks = await assembled(memory)
     opening = blocks[0].value
     for sequence, (role, body) in enumerate([("assistant", "initial reply"), ("user", "follow-up request")], start=2):
         record = replace(opening, id=f"turn-{sequence}", type=None, role=role, content=body)
         blocks.append(ContextBlock(record.id, "agent_recall", "history", record, {"sequence": sequence}))
     first, reply, latest = compile_prompt(blocks, request).messages
-    assert (first.content.index("## Capabilities") < first.content.index("kb_get tasks/session/previous")
+    assert (first.content.index("## Capabilities") < first.content.index("## Current Task")
             < first.content.index("## Opening Message") < first.content.index(BODY))
     assert reply.role == "assistant" and reply.content == "initial reply"
-    assert "## Current Message\nfollow-up request" in latest.content
-    assert "## Current Message" not in first.content and "kb_get tasks/session/previous" not in latest.content
+    assert "workspace revision" not in first.content
+    assert "old description\n\n## Opening Message\n" in first.content
+    assert "## Current Task" not in latest.content and "old description" not in latest.content
+    assert "workspace revision one\n\nkb_get tasks/session/previous\n\n## Current Message\nfollow-up request" in latest.content
+    assert "## Current Message" not in first.content and "kb_get tasks/session/previous" not in first.content
+    assert "## Capabilities" not in latest.content
 
 
 async def test_fresh_task_resources_stay_with_its_request_after_previous_task_history(memory):
@@ -177,9 +191,13 @@ async def test_fresh_task_resources_stay_with_its_request_after_previous_task_hi
     request.task.user_prompt = "a new request"
     request.task.user_prompt_in_memory = False
     previous, current = compile_prompt(blocks, request).messages
+    assert "workspace revision" not in previous.content
+    assert "workspace revision one\n\nkb_get tasks/session/previous\n\n## Current Task\n" in current.content
+    assert "old description\n\n## Current Message\na new request" in current.content
     assert "kb_get tasks/session/previous" not in previous.content and "## Capabilities" not in previous.content
-    assert (current.content.index("## Current Task") < current.content.index("## Capabilities")
-            < current.content.index("kb_get tasks/session/previous") < current.content.index("## Current Message\na new request"))
+    assert (current.content.index("## Capabilities") < current.content.index("## Project Background")
+            < current.content.index("kb_get tasks/session/previous") < current.content.index("## Current Task")
+            < current.content.index("## Current Message\na new request"))
 
 
 async def test_unpersisted_inputs_and_react_messages_are_self_contained(memory):

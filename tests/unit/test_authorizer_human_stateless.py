@@ -9,7 +9,7 @@ from ctx_weft.protocols.context import ProviderContext
 from ctx_weft.protocols.hitl import HitlDecision, ToolResultDelivery
 from ctx_weft.providers.authorizer import HumanConfirmationAuthorizer
 
-CAP = ToolCapability(id="fs:bash_exec", name="bash_exec", description="runs shell",
+CAP = ToolCapability(provider="fs", id="fs:bash_exec", name="bash_exec", description="runs shell",
                      input_schema={})
 CTX = ProviderContext(session_id="s1", tenant_id="default", task_id="t1", agent_id="a1")
 

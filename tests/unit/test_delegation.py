@@ -103,7 +103,7 @@ class _DispatchProvider(ToolCapabilityProvider):
     name = "control"
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id="control:delegate_task", name="delegate_task", description="dispatch")
+        return ToolCapability(provider="control", id="control:delegate_task", name="delegate_task", description="dispatch")
 
     async def list(self, ctx):
         return [self._cap()]
@@ -127,7 +127,7 @@ class _PlanDispatchProvider(ToolCapabilityProvider):
     name = "control"
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id="control:delegate_plan", name="delegate_plan", description="plan")
+        return ToolCapability(provider="control", id="control:delegate_plan", name="delegate_plan", description="plan")
 
     async def list(self, ctx):
         return [self._cap()]
@@ -158,7 +158,7 @@ async def test_gateway_delegate_plan_still_eager_writes_envelope() -> None:
     """
     mem = InMemoryMemoryProvider()
     cache = CapabilityCache()
-    cap = ToolCapability(id="control:delegate_plan", name="delegate_plan", description="plan")
+    cap = ToolCapability(provider="control", id="control:delegate_plan", name="delegate_plan", description="plan")
     cache.put("agt_1", [cap])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[_PlanDispatchProvider()],
@@ -196,7 +196,7 @@ async def test_gateway_delegate_task_defers_frame_to_finalize() -> None:
     （无 AGENT_CONVERSATION_TURN 框、无 TASK_DISPATCH、无即时 TOOL_RESULT）。"""
     mem = InMemoryMemoryProvider()
     cache = CapabilityCache()
-    cap = ToolCapability(id="control:delegate_task", name="delegate_task", description="dispatch")
+    cap = ToolCapability(provider="control", id="control:delegate_task", name="delegate_task", description="dispatch")
     cache.put("agt_1", [cap])
     gw = CapabilityGateway(
         capability_cache=cache,
@@ -231,7 +231,7 @@ class _AssessProvider(ToolCapabilityProvider):
     name = "control"
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id="control:report_observation",
+        return ToolCapability(provider="control", id="control:report_observation",
                               name="report_observation", description="verdict")
 
     async def list(self, ctx):
@@ -270,7 +270,7 @@ async def test_gateway_silent_tool_writes_nothing_to_task_layer() -> None:
     """report_observation（编排/裁决）不入 task 对话——其 HITL 回复改由 finalize 注入。"""
     mem = InMemoryMemoryProvider()
     cache = CapabilityCache()
-    cap = ToolCapability(id="control:report_observation",
+    cap = ToolCapability(provider="control", id="control:report_observation",
                          name="report_observation", description="verdict")
     cache.put("agt_1", [cap])
     gw = CapabilityGateway(

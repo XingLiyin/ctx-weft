@@ -603,7 +603,7 @@ def _make_recognize_intent_state():
     task = SimpleNamespace(
         id="t1", parent_task_id=None, title="", status="RUNNING", settings=SimpleNamespace())
     scope = MemoryAddress(session_id="s1", task_id="t1", agent_id="a1")
-    cap = ToolCapability(id="cap1", name="update_task_metadata", purposes=["recognize_intent"])
+    cap = ToolCapability(provider="control", id="cap1", name="update_task_metadata", purposes=["recognize_intent"])
     from ctx_weft.core.loop.driver import LoopState
     return LoopState(
         run_id="run-test", session=session, task=task, agent=agent, scope=scope,

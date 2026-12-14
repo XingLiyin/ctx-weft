@@ -41,7 +41,7 @@ class _Echo(ToolCapabilityProvider):
         self._schema = schema or {}
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id="mcp:a:search", name="search", description="s",
+        return ToolCapability(provider="mcp:a", id="mcp:a:search", name="search", description="s",
                               input_schema=self._schema)
 
     async def list(self, ctx): return [self._cap()]

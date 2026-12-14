@@ -119,7 +119,7 @@ async def test_ot06_finished_but_memory_write_crashed_backfills(tmp_path):
     class _Tool(ToolCapabilityProvider):
         name = "fx"
         def _cap(self):
-            return ToolCapability(id="fx:act", name="act", description="d",
+            return ToolCapability(provider="fx", id="fx:act", name="act", description="d",
                                   side_effects=True)
         async def list(self, ctx): return [self._cap()]
         async def retrieve(self, ctx): return [self._cap()]
@@ -230,7 +230,7 @@ async def test_ot14_delegate_completed_reentry_no_duplicate_children():
     for name in ("delegate_task", "delegate_plan", "finish_task",
                  "report_observation", "update_task_metadata",
                  "report_observation", "ask_user"):
-        cache.register_global([TC(id=f"control:{name}", name=name, description="d")])
+        cache.register_global([TC(provider="control", id=f"control:{name}", name=name, description="d")])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[control],
         memory=mem, event_bus=bus)

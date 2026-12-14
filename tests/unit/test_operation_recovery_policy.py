@@ -55,7 +55,7 @@ class _EffectTool(ToolCapabilityProvider):
         self.executions = 0
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id="fx:act", name="act", description="d",
+        return ToolCapability(provider="fx", id="fx:act", name="act", description="d",
                               side_effects=True, recovery_policy=self.policy)
 
     async def list(self, ctx): return [self._cap()]
@@ -353,7 +353,7 @@ async def test_human_decision_default_mapping():
     from ctx_weft.protocols.hitl import HITL_OUTCOME_ACCEPTED, HitlDecision
 
     rr = _Rerun(AuthorizationDecision(allowed=True))
-    cap = ToolCapability(id="fx:act", name="act", description="d")
+    cap = ToolCapability(provider="fx", id="fx:act", name="act", description="d")
     rc = RerunContext(tool_call_id="tc", attempts=())
     approved = await rr.on_human_decision(
         cap, rc, None, None, "tc", HitlDecision(outcome=HITL_OUTCOME_ACCEPTED))

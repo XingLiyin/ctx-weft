@@ -161,7 +161,7 @@ def _capability_facts(context, purpose: str, capabilities=None) -> list[dict[str
         if kind == "skill" and current_skill:
             candidates = [
                 block for block in candidates
-                if qualify(block["definition"]["id"]) != current_skill
+                if block["definition"]["qualified_name"] != current_skill
             ]
         if not candidates:
             continue
@@ -170,7 +170,7 @@ def _capability_facts(context, purpose: str, capabilities=None) -> list[dict[str
         for block in candidates:
             cap = block["definition"]
             item = dict(
-                name=qualify(cap["id"]),
+                name=cap["qualified_name"],
                 signature=_compact_signature(cap.get("input_schema")),
                 description=cap["description"],
             )

@@ -79,8 +79,8 @@ async def test_untrimmed_estimate_is_reused_when_it_fits_the_sending_budget():
 async def test_dynamic_tools_do_not_change_the_cached_base():
     inputs, state, ctx, _ = await setup()
     ctx.capability_cache = CapabilityCache()
-    initial = ToolCapability(id="test:read", name="read", purposes=["act"])
-    pinned = ToolCapability(id="test:extra", name="extra", purposes=["act"])
+    initial = ToolCapability(provider="test", id="test:read", name="read", purposes=["act"])
+    pinned = ToolCapability(provider="test", id="test:extra", name="extra", purposes=["act"])
     ctx.capability_cache.put("a", [initial])
     first = await build_llm_request(ctx, state, inputs)
     ctx.capability_cache.pin("a", "t", [pinned])

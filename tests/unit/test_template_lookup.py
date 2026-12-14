@@ -36,7 +36,7 @@ class _Prov(AgentCapabilityProvider):
     async def list(self, ctx):
         if self._list_error:
             raise RuntimeError("list boom")
-        return [AgentCapability(id=f"{self.name}:{tid}", name=tid, template_name=tid)
+        return [AgentCapability(provider=self.name, id=f"{self.name}:{tid}", name=tid, template_name=tid)
                 for tid in self._templates]
 
     async def get_template(self, template_id, version, ctx):

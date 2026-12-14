@@ -46,16 +46,19 @@ class LocalAgentTemplateProvider(AgentCapabilityProvider):
         self._loader = loader or TemplateLoader()
 
     async def list(self, ctx: ProviderContext) -> list[Capability]:
-        return [
-            AgentCapability(
-                id=f"{PROVIDER_NAME}:{t.id}",
+        caps = []
+        for _, t in self._loader.scan(self._root):
+            cap = AgentCapability(
+                provider=self.name,
+                id=f"{self.name}:{t.id}",
                 name=t.id,
                 template_name=t.id,
                 description=t.description,
                 version=t.version,
             )
-            for _, t in self._loader.scan(self._root)
-        ]
+            cap.qualified_name = self.qualify(cap)
+            caps.append(cap)
+        return caps
 
     async def get_template(
         self, template_id: str, version: str | None, ctx: ProviderContext,
@@ -69,7 +72,7 @@ class LocalAgentTemplateProvider(AgentCapabilityProvider):
         """
         for _, t in self._loader.scan(self._root):
             if t.id == template_id:
-                return dataclasses.replace(t, id=f"{PROVIDER_NAME}:{t.id}")
+                return dataclasses.replace(t, id=f"{self.name}:{t.id}")
         return None
 
     async def describe(self, ctx: ProviderContext) -> CapabilityProviderInfo:

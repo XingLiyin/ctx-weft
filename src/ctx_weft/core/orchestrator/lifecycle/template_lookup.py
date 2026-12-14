@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 from ctx_weft.core.models.errors import TemplateNotFoundError
 from ctx_weft.protocols.capability import (
-    AgentCapability, AgentCapabilityProvider, qualify,
+    AgentCapability, AgentCapabilityProvider,
 )
 
 if TYPE_CHECKING:
@@ -66,7 +66,7 @@ class TemplateLookup:
                 logger.exception("TemplateLookup: provider %r list() failed", p.name)
                 continue
             for cap in caps:
-                if isinstance(cap, AgentCapability) and qualify(cap.id) == qualified:
+                if isinstance(cap, AgentCapability) and cap.provider == p.name and cap.qualified_name == qualified:
                     return cap.id
         return qualified
 

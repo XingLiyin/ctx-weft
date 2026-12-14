@@ -278,7 +278,7 @@ class _GatedTool(ToolCapabilityProvider):
         self.invocations = 0
 
     async def list(self, ctx):
-        return [ToolCapability(id="fs:bash_exec", name="bash_exec", description="run")]
+        return [ToolCapability(provider="fs", id="fs:bash_exec", name="bash_exec", description="run")]
 
     async def retrieve(self, ctx):
         return await self.list(ctx)
@@ -303,7 +303,7 @@ class _AskUserLike(ToolCapabilityProvider):
     name = "control"
 
     async def list(self, ctx):
-        return [ToolCapability(id="control:ask_user", name="ask_user", description="ask")]
+        return [ToolCapability(provider="control", id="control:ask_user", name="ask_user", description="ask")]
 
     async def retrieve(self, ctx):
         return await self.list(ctx)
@@ -371,7 +371,7 @@ def _loop_ctx(service, waiter) -> LoopContext:
 async def test_human_authorizer_denies_instead_of_raising_when_unattended() -> None:
     tool = _GatedTool()
     gw, svc, waiter, reg = _gateway_env(
-        tool, ToolCapability(id="fs:bash_exec", name="bash_exec", description="run"),
+        tool, ToolCapability(provider="fs", id="fs:bash_exec", name="bash_exec", description="run"),
         authorizers={"fs:bash_exec": HumanConfirmationAuthorizer()},
     )
     result = await asyncio.wait_for(
@@ -389,7 +389,7 @@ async def test_human_authorizer_denies_instead_of_raising_when_unattended() -> N
 async def test_ask_user_yields_a_self_decide_result_when_unattended() -> None:
     gw, svc, waiter, reg = _gateway_env(
         _AskUserLike(),
-        ToolCapability(id="control:ask_user", name="ask_user", description="ask"),
+        ToolCapability(provider="control", id="control:ask_user", name="ask_user", description="ask"),
     )
     result = await asyncio.wait_for(
         gw.invoke(ASK_USER_NAME, {"question": "which region?"}, _state(unattended=True),
@@ -406,7 +406,7 @@ async def test_attended_ask_user_still_parks_for_a_human() -> None:
     """不改既有语义：有人在的时候，还是照常登记、照常等人。"""
     gw, svc, waiter, reg = _gateway_env(
         _AskUserLike(),
-        ToolCapability(id="control:ask_user", name="ask_user", description="ask"),
+        ToolCapability(provider="control", id="control:ask_user", name="ask_user", description="ask"),
     )
     task = asyncio.create_task(gw.invoke(
         ASK_USER_NAME, {"question": "which region?"}, _state(unattended=False),

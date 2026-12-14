@@ -42,7 +42,7 @@ class _StubAgents(AgentCapabilityProvider):
     name = "stub_agents"
 
     async def list(self, ctx):
-        return [AgentCapability(id="stub_agents:a", name="a", kind="agent")]
+        return [AgentCapability(provider="stub_agents", id="stub_agents:a", name="a", kind="agent")]
 
     async def get_template(self, template_id, version, ctx):
         return None

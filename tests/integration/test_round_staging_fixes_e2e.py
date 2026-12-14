@@ -285,7 +285,7 @@ class _SlowTool(ToolCapabilityProvider):
         self.invocations = 0
 
     async def list(self, ctx):
-        return [ToolCapability(id="slow:work", name="work", description="slow work")]
+        return [ToolCapability(provider="slow", id="slow:work", name="work", description="slow work")]
 
     async def retrieve(self, ctx):
         return await self.list(ctx)

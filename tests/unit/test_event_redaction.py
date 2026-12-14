@@ -202,7 +202,7 @@ async def test_recognize_intent_prompt_event_keeps_text_not_empty():
 
     bus = _RecordingBus()
 
-    cap = ToolCapability(id="cap1", name="update_task_metadata", purposes=["recognize_intent"])
+    cap = ToolCapability(provider="control", id="cap1", name="update_task_metadata", purposes=["recognize_intent"])
     ctx = LoopContext(
         assembler=_FakeAssembler(),
         llm=_FakeLLM(),

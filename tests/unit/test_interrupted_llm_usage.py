@@ -63,6 +63,7 @@ def setup(entry, client):
     ctx.assembler.assemble = assemble
     task.title = ""
     state.extra["bound_capabilities"] = [ToolCapability(
+        provider="control",
         id="metadata", name="metadata", purposes=["recognize_intent"])]
     store = InMemoryEventStore()
     ctx.event_bus.attach_commit_gate(CommitGate(store))

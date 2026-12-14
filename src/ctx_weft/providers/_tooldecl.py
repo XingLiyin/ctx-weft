@@ -41,6 +41,7 @@ def make_tool_registry(provider_name: str):
         def decorator(fn: Callable) -> Callable:
             doc = inspect.cleandoc(fn.__doc__ or "")
             cap = ToolCapability(
+                provider=provider_name,
                 id=f"{provider_name}:{fn.__name__}",
                 name=fn.__name__,
                 kind="tool",

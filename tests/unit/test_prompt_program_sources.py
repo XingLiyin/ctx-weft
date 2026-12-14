@@ -146,6 +146,7 @@ async def test_context_assembler_compiles_without_composer_or_budget() -> None:
 @pytest.mark.asyncio
 async def test_tools_and_capability_prose_share_the_collected_snapshot() -> None:
     capability = ToolCapability(
+        provider="local",
         id="local:search",
         name="search",
         description="Search records",
@@ -191,6 +192,7 @@ async def test_tools_and_capability_prose_share_the_collected_snapshot() -> None
 @pytest.mark.asyncio
 async def test_tools_follow_capabilities_pinned_after_assembly() -> None:
     initial = ToolCapability(
+        provider="local",
         id="local:search",
         name="search",
         description="Search records",
@@ -198,6 +200,7 @@ async def test_tools_follow_capabilities_pinned_after_assembly() -> None:
         purposes=["act"],
     )
     pinned = ToolCapability(
+        provider="local",
         id="local:inspect",
         name="inspect",
         description="Inspect a record",

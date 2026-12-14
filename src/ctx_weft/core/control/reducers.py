@@ -1935,6 +1935,9 @@ class OperationFacts:
     #: 只可能发生在 `spillable=False`（不收敛）的工具上，而那类全是只读可重新派生的。
     result_length: int | None = None
     last_attempt_at: "datetime | None" = None
+    capability_id: str = ""
+    provider: str = ""
+    binding_revision: str = ""
 
     @property
     def truncated(self) -> bool:
@@ -1962,6 +1965,9 @@ def fold_operations(events: list[Event]) -> dict[str, OperationFacts]:
                 invoked=True,
                 attempts=(*facts.attempts, payload.get("invocation_id", "")),
                 last_attempt_at=ev.timestamp,
+                capability_id=payload.get("capability_id", ""),
+                provider=payload.get("provider", ""),
+                binding_revision=payload.get("binding_revision", ""),
             )
         elif ev.type == EventType.CAPABILITY_FINISHED:
             facts = replace(

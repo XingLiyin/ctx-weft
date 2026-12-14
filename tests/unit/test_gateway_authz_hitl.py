@@ -98,7 +98,7 @@ class _AsksButNotGated(Authorizer):
 
 
 def _cap() -> ToolCapability:
-    return ToolCapability(id=_CAP_ID, name="bash_exec", description="run shell")
+    return ToolCapability(provider="fs", id=_CAP_ID, name="bash_exec", description="run shell")
 
 
 def _text_of(content) -> str:

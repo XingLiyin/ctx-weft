@@ -32,7 +32,7 @@ class _SkillProvider(SkillCapabilityProvider):
     execution_instructions = ""
 
     async def list(self, ctx):
-        return [SkillCapability(id="local_skill:pdf", name="pdf", description="d")]
+        return [SkillCapability(provider="local_skill", id="local_skill:pdf", name="pdf", description="d")]
 
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name)
@@ -58,6 +58,7 @@ class _SkillProvider(SkillCapabilityProvider):
 @pytest.mark.parametrize("execution_instructions", ["", "Use resource://skill/scripts with exec_script."])
 async def test_loads_by_bare_name_from_qualified_skill_name(execution_instructions) -> None:
     capability = SkillCapability(
+        provider="local_skill",
         id="local_skill:pdf",
         name="pdf",
         description="d",

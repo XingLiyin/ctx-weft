@@ -66,8 +66,8 @@ def qualify(capability_id: str) -> str:
     LLM function names allow only ``^[A-Za-z0-9_-]{1,64}$`` — colons are invalid,
     so the ``provider:tool`` id is encoded with ``__`` as the separator
     (``mcp:github:create_issue`` → ``mcp__github__create_issue``). This is the
-    single canonical tool name the LLM sees, stores in memory, and is classified
-    by. Routing still uses the raw ``cap.id``.
+    default name. Providers can supply a different ``cap.qualified_name``.
+    Dispatch uses ``cap.provider`` and passes ``cap.id`` to the provider.
     """
     return capability_id.replace(":", "__")
 
@@ -102,7 +102,7 @@ class RecoveryPolicy(StrEnum):
 
     重跑授权**由宿主注册，不由 provider 实现**：知道怎么查证外部真值的那个对象，未必
     是提供工具的那个对象（MCP 工具尤其如此）。走注册通道，宿主才能给自己不控制的
-    provider 挂上，粒度也和事前授权一样是三级（capability_id > provider 前缀 > 无）。
+    provider 挂上，粒度也和事前授权一样是三级（capability_id > provider 注册名 > 无）。
     """
 
     IDEMPOTENT = "idempotent"
@@ -137,8 +137,33 @@ class Capability:
     kind: Literal["tool", "skill", "agent"]
     description: str = ""
     purposes: list[Purpose] = field(default_factory=lambda: ["act"])
+    # Keep positional arguments in subclasses in their original order.
+    provider: str = field(kw_only=True)
+    qualified_name: str = field(default="", kw_only=True)
+    binding_revision: str = field(default="", kw_only=True)
+    # This capability must be admitted by retrieve(), even for a required ref.
+    requires_retrieval: bool = field(default=False, kw_only=True)
+    # Only for matching existing template policy. Never use aliases to dispatch.
+    template_aliases: tuple[str, ...] = field(default=(), kw_only=True)
+
+    def matches_policy(self, ids: set[str]) -> bool:
+        return self.id in ids or any(alias in ids for alias in self.template_aliases)
+
+    def validate_for(self, provider: str) -> None:
+        """Check a provider's listing without changing its identity."""
+        if self.provider != provider:
+            raise ValueError(f"Invalid provider for capability {self.id!r}")
+        name = self.qualified_name
+        if not isinstance(name, str) or not name or (self.kind == "tool" and not re.fullmatch(r"[A-Za-z0-9_-]+", name)):
+            raise ValueError(f"Invalid model name for capability {self.id!r}")
+        if self.kind == "tool" and len(name) > 64:
+            raise ValueError(f"Model tool name exceeds 64 characters for {self.id!r}")
 
     def __post_init__(self) -> None:
+        if not isinstance(self.provider, str) or not self.provider.strip():
+            raise ValueError(f"Missing provider for capability {self.id!r}")
+        if self.qualified_name == "":
+            self.qualified_name = qualify(self.id)
         # 归一 description：声明为 str，但 provider 可能透传 None（如无描述的 MCP 工具 /
         # sub-agent 模板）。None 会经 CapabilitySource 落成 ContextBlock.content=None，
         # 装配期 content_to_text 迭代 None 崩溃。在唯一构造入口堵住，覆盖所有子类/provider。
@@ -168,7 +193,7 @@ class ToolCapability(Capability):
 @dataclass
 class SkillCapability(Capability):
     """轻量描述符：不含 dir / source / remote_source_name。
-    provider 通过 cap.id prefix 隐式关联（"local_skill:x" → LocalSkillCapabilityProvider）。
+    由 Provider 指定实际来源和模型名称。
     """
     kind: str = "skill"
     triggers: list[str] = field(default_factory=list)
@@ -249,7 +274,11 @@ class CapabilityProviderInfo:
 # ── Provider 基类 + 三个子类 ───────────────────────────────────────────────────
 
 class CapabilityProvider(ABC):
-    """所有 provider 的基类：仅声明 list()、retrieve() 和 describe()。"""
+    """list/retrieve 返回的每项能力都应携带 provider 和 qualified_name。
+
+    默认模型名称在 Capability 构造时生成。自定义命名时由 Provider 在返回前
+    将 self.qualify(capability) 的结果写入 qualified_name。
+    """
 
     name: str
     # 可选：描述本 provider 的 capability 集合能做什么、应当如何使用。
@@ -257,6 +286,14 @@ class CapabilityProvider(ABC):
     # initialize.instructions 填充。上下文装配读取 describe(ctx).description；
     # 按上下文路由的 provider 应在 describe 中返回对应作用域的描述。
     description: str = ""
+
+    async def validate_binding(self, capability: Capability, ctx: ProviderContext) -> bool:
+        """Recheck a gated capability before use. Providers opt in with requires_retrieval."""
+        return False
+
+    def qualify(self, capability: Capability) -> str:
+        """Return a deterministic model-facing name for this capability."""
+        return qualify(capability.id)
 
     @abstractmethod
     async def list(self, ctx: ProviderContext) -> list[Capability]: ...
@@ -517,7 +554,7 @@ class RerunAuthorizer(ABC):
         registry.register_capability(provider, rerun_authorizer=ChargeRerunAuthorizer())
         registry.set_capability_rerun_authorizer("mcp-github:create_issue", ...)
 
-    解析与事前授权同为三级：精确 capability_id > provider 前缀 > 无（= 不重跑）。
+    解析与事前授权同为三级：精确 capability_id > provider 注册名 > 无（= 不重跑）。
 
     ## Provider 侧要配合的唯一一条
 

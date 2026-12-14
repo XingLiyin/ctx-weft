@@ -47,6 +47,7 @@ class InlineAgentTemplateProvider(AgentCapabilityProvider):
     async def list(self, ctx: ProviderContext) -> list:
         return [
             AgentCapability(
+                provider=self.name,
                 id=f"{self.name}:{t.id}", name=t.id, template_name=t.id,
                 description=t.metadata.get("description", ""), version=t.version,
             )

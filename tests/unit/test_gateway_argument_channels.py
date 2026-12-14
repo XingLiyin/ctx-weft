@@ -43,6 +43,7 @@ class _HeaderEcho(ToolCapabilityProvider):
 
     def _cap(self) -> ToolCapability:
         return ToolCapability(
+            provider="mcp:web",
             id="mcp:web:fetch", name="fetch", description="d",
             input_schema={"type": "object",
                           "properties": {"url": {"type": "string"},

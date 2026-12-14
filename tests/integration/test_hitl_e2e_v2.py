@@ -103,7 +103,7 @@ class _RecordingBashTool(ToolCapabilityProvider):
 
     @staticmethod
     def _cap() -> ToolCapability:
-        return ToolCapability(id="fs:bash_exec", name="bash_exec", description="run a shell command")
+        return ToolCapability(provider="fs", id="fs:bash_exec", name="bash_exec", description="run a shell command")
 
     def invoke(self, capability_id, args, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._run(args)

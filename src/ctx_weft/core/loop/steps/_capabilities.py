@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 
+
 from ctx_weft.core.capabilities.resolver import CapabilityResolver
 from ctx_weft.core.capabilities.control_tools import ControlCapabilityProvider
 from ctx_weft.core.capabilities.skill_executor import SkillExecutorCapabilityProvider
@@ -31,13 +32,15 @@ async def resolve_capabilities(state, ctx) -> list:
     builtin_caps: list = []
     other_providers: list = []
     for p in ctx.capability_providers:
-        if isinstance(p, ControlCapabilityProvider):
-            builtin_caps.extend(c for c in await p.list(ctx.provider_ctx) if c.id not in forbidden_ids)
-        elif isinstance(p, SkillExecutorCapabilityProvider):
-            if skill_name:
-                builtin_caps.extend(c for c in await p.list(ctx.provider_ctx) if c.id not in forbidden_ids)
-        else:
+        if not isinstance(p, (ControlCapabilityProvider, SkillExecutorCapabilityProvider)):
             other_providers.append(p)
+            continue
+        if isinstance(p, SkillExecutorCapabilityProvider) and not skill_name:
+            continue
+        for cap in await p.list(ctx.provider_ctx):
+            cap.validate_for(p.name)
+            if not cap.matches_policy(forbidden_ids):
+                builtin_caps.append(cap)
 
     resolved = await CapabilityResolver().resolve(
         template=template, task=state.task, providers=other_providers, ctx=ctx.provider_ctx,
@@ -67,9 +70,8 @@ async def resolve_and_bind(state, ctx) -> list:
         forbidden_ids = {
             ref.capability_id for ref in template.capability_refs if ref.mode == "forbidden"
         } if template is not None else set()
-        _control_prefix = f"{_CONTROL}:"
-        control = [c for c in bound if c.id.startswith(_control_prefix)]
-        other = [c for c in bound if not c.id.startswith(_control_prefix)]
+        control = [c for c in bound if c.provider == _CONTROL]
+        other = [c for c in bound if c.provider != _CONTROL]
         ctx.capability_cache.register_global(control)
         ctx.capability_cache.put(state.agent.id, other, forbidden_ids=forbidden_ids)
     return bound

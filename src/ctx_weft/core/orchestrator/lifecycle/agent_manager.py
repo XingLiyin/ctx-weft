@@ -520,7 +520,7 @@ class AgentLifecycleManager:
     ) -> str:
         """`provider__name` → `provider:name`；已是规范形态或归一不出则原样返回。
 
-        两步，精确优先：① 问 provider（`resolve_qualified` 逐个比对 `qualify(cap.id)`，
+        两步，精确优先：① 问 provider（`resolve_qualified` 逐个比对 `cap.qualified_name`，
         能处理 `qualify` 的固有歧义——它是 `":" → "__"` 的无损替换，名字本身含 `__` 时
         反向拆不唯一）；② provider 的 `list()` 没暴露 AgentCapability 时退回字符串归一，
         只换**第一个** `__`——agent 模板 provider 名是单段（`agent` / `cowork`），第一个

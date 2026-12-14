@@ -62,6 +62,7 @@ class _SlowEffectTool(ToolCapabilityProvider):
 
     def _cap(self) -> ToolCapability:
         return ToolCapability(
+            provider="slow",
             id="slow:effect", name="effect", description="slow external operation",
             input_schema={"type": "object", "properties": {"n": {"type": "integer"}}},
             side_effects=True, recovery_policy="reviewed",

@@ -11,6 +11,7 @@ from ctx_weft.protocols.capability import ToolCapability
 
 async def _collect_tool_block():
     cap = ToolCapability(
+        provider="mcp:github",
         id="mcp:github:create_issue", name="create_issue",
         description="Create an issue.", input_schema={"type": "object"},
         purposes=["act"],

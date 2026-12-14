@@ -477,7 +477,12 @@ class CapabilityGateway:
 
         # 第四维 `invocation_key`：**同一次调用**才算合法重入（复审 I3）。用原始参数，
         # 不是改写后的——冷路径 reconcile 拿的就是对话里记着的原始参数。
-        inv_key = invocation_key(tool_name, arguments)
+        # Existing approval keys remain valid for legacy tools. A changed
+        # stable binding may not reuse an approval for the same display name.
+        identity = tool_name
+        if cap.binding_revision or cap.id != cap.provider + ":" + cap.name:
+            identity = json.dumps([cap.id, cap.provider, cap.binding_revision, tool_name])
+        inv_key = invocation_key(identity, arguments)
 
         # 2. 重跑授权（spec: tool-operations）——**先于事前授权**。
         #
@@ -541,6 +546,26 @@ class CapabilityGateway:
                 invocation_id=invocation_id, tool_name=tool_name,
                 content=facts.result, is_error=(facts.outcome == "error"))
 
+        # Completed outcomes above are replayable even when the implementation
+        # changes. Never transfer an unfinished invocation to a different target.
+        if facts is not None and facts.invoked and (
+                (facts.capability_id and facts.capability_id != cap.id)
+                or (facts.provider and facts.provider != cap.provider)
+                or facts.binding_revision != cap.binding_revision):
+            return await self._error_and_record(
+                state, ctx, tool_name, invocation_id,
+                runtime_prompt('unknown_tool', tool=tool_name),
+                is_dispatch, is_silent, tool_call_id,
+            )
+
+        if cap.requires_retrieval:
+            owner = self._provider_index.get(cap.provider)
+            if owner is None or not await owner.validate_binding(cap, ctx.provider_ctx):
+                return await self._error_and_record(
+                    state, ctx, tool_name, invocation_id, runtime_prompt('unknown_tool', tool=tool_name),
+                    is_dispatch, is_silent, tool_call_id,
+                )
+
         if facts is not None and facts.invoked and not facts.finished and not unstarted:
             if normalize_recovery_policy(
                     getattr(cap, "recovery_policy", None)) is RecoveryPolicy.IDEMPOTENT \
@@ -559,7 +584,7 @@ class CapabilityGateway:
                         is_dispatch=is_dispatch, is_silent=is_silent)
 
         # 3. Authorization：按 cap.id 前缀取 per-provider authorizer，无则用 default
-        authorizer = self._get_authorizer(cap.id)
+        authorizer = self._get_authorizer(cap.id, cap.provider)
         # 决定缓存短路（冷路径重入 · 授权步）：registry 已有该 tool_call 的人工决定 →
         # 连 authorize() 都不调。工具步的同一短路在 `_resolve_human` 里（那时才知道要问人）。
         # 内存 pending（活的等待）不算「已答过」，registry.decision_for 已保证这点。
@@ -662,7 +687,7 @@ class CapabilityGateway:
         audit_args = _sanitize(effective_args)
 
         # 4. Find provider
-        provider = self._find_provider(cap.id)
+        provider = self._provider_index.get(cap.provider)
         if provider is None:
             return await self._error_and_record(
                 state, ctx, tool_name, invocation_id,
@@ -708,7 +733,14 @@ class CapabilityGateway:
             ctx.provider_ctx,
             invocation_id=invocation_id,
             extra={**ctx.provider_ctx.extra, "tool_call_id": tool_call_id},
+            binding_revision=cap.binding_revision,
         )
+
+        if cap.provider == "skill_executor":
+            provider_ctx.extra["_bound_skills"] = {
+                (c.provider, c.id, c.qualified_name, c.binding_revision)
+                for c in self._cache.available(state.agent.id, state.task.id) if c.kind == "skill"
+            }
 
         # 执行期异常不在这里补任何「结束」事件：`CapabilityInvoked` 已发而
         # `CapabilityFinished` 未发，**正是**「副作用可能已发生、结果不可判定」这个
@@ -872,6 +904,8 @@ class CapabilityGateway:
                 "invocation_id": invocation_id,
                 "capability_name": tool_name,
                 "capability_id": cap.id,
+                "provider": cap.provider,
+                "binding_revision": cap.binding_revision,
                 "arguments": sanitized,
                 "tool_call_id": tool_call_id,
             }, origin=EventOrigin.LOOP_CAPABILITY_GATEWAY))
@@ -959,7 +993,7 @@ class CapabilityGateway:
         """
         streamed = _ToolStream()
         try:
-            return await self._stream_events(events, state, invocation_id, out=streamed)
+            return await self._stream_events(events, state, invocation_id, out=streamed, provider_ctx=provider_ctx)
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 await provider.cancel(invocation_id, provider_ctx)
@@ -972,7 +1006,7 @@ class CapabilityGateway:
                                event_metadata=streamed.event_metadata)
 
     async def _stream_events(
-        self, events, state, invocation_id, *, out=None,
+        self, events, state, invocation_id, *, out=None, provider_ctx=None,
     ) -> "_ToolStream":
         """消费一个 `CapabilityEvent` 流，聚合 result/metadata/error。
 
@@ -1028,8 +1062,11 @@ class CapabilityGateway:
                     # 「把这批能力加进当前 task 的可用面」。**与 needs_human 相反，不 break**：
                     # pin 不是流的终点，工具随后照常 yield 自己的 result。落进 cache 即当轮
                     # 生效——AssembledPrompt.tools 每次读都问 cache，不是装配期的快照。
-                    self._cache.pin(
-                        state.agent.id, state.task.id, ev.payload.get("capabilities") or [])
+                    caps = ev.payload.get("capabilities") or []
+                    if provider_ctx is not None:
+                        caps = await self._validate_pins(caps, provider_ctx)
+                    self._cache.pin(state.agent.id, state.task.id, caps,
+                                    atomic=ev.payload.get("atomic") is True)
         finally:
             aclose = getattr(events, "aclose", None)
             if aclose is not None:
@@ -1111,13 +1148,30 @@ class CapabilityGateway:
             await ctx.hitl.close_for_tool_call(ctx.provider_ctx.session_id, tool_call_id)
         return memory_id
 
-    def _find_provider(self, capability_id: str) -> ToolCapabilityProvider | None:
-        prefix = capability_id.rsplit(":", 1)[0]
-        return self._provider_index.get(prefix)
+    async def _validate_pins(self, caps, ctx):
+        # A discovery tool can propose other providers' capabilities. Only the
+        # target's authorized listing supplies the executable definitions.
+        owners = {p.name: p for p in self._providers}
+        snapshots = {}
+        result = []
+        for proposed in caps:
+            name = proposed.provider
+            provider = owners.get(name)
+            if provider is None:
+                raise ValueError("Pin provider unavailable")
+            if name not in snapshots:
+                snapshots[name] = await provider.list(ctx)
+            matches = [c for c in snapshots[name] if c.id == proposed.id and c.kind == proposed.kind]
+            if (len(matches) != 1 or matches[0].binding_revision != proposed.binding_revision
+                    or matches[0].qualified_name != proposed.qualified_name):
+                raise ValueError("Pin target unavailable or ambiguous")
+            matches[0].validate_for(name)
+            result.append(matches[0])
+        return result
 
     # ── 重跑授权（spec: tool-operations）──────────────────────────────────────
 
-    def _get_rerun_authorizer(self, capability_id: str) -> "RerunAuthorizer | None":
+    def _get_rerun_authorizer(self, capability_id: str, provider_name: str) -> "RerunAuthorizer | None":
         """三级解析，与 `_get_authorizer` 同构——**但没有 default**。
 
         缺省是「不重跑」，而不是某个兜底实现：重跑是危险决定，没人表过态时唯一安全的
@@ -1126,8 +1180,7 @@ class CapabilityGateway:
         """
         if capability_id in self._rerun_authorizers:
             return self._rerun_authorizers[capability_id]
-        prefix = capability_id.rsplit(":", 1)[0]
-        return self._rerun_authorizers.get(prefix)
+        return self._rerun_authorizers.get(provider_name)
 
     async def _authorize_rerun(
         self, cap, facts, state: "LoopState", ctx: "LoopContext",
@@ -1151,7 +1204,7 @@ class CapabilityGateway:
             tool_call_id=tool_call_id,
             attempts=tuple(getattr(facts, "attempts", ()) or ()),
             last_attempt_at=getattr(facts, "last_attempt_at", None))
-        rerun = self._get_rerun_authorizer(cap.id)
+        rerun = self._get_rerun_authorizer(cap.id, cap.provider)
         if rerun is None:
             logger.info(
                 "CapabilityGateway: no rerun authorizer for %s — concluding unverified", cap.id)
@@ -1226,11 +1279,10 @@ class CapabilityGateway:
             invocation_id=invocation_id, tool_name=tool_name,
             content=content, is_error=verdict.result_is_error, memory_id=memory_id)
 
-    def _get_authorizer(self, capability_id: str) -> Authorizer:
+    def _get_authorizer(self, capability_id: str, provider_name: str) -> Authorizer:
         if capability_id in self._provider_authorizers:
             return self._provider_authorizers[capability_id]
-        prefix = capability_id.rsplit(":", 1)[0]
-        return self._provider_authorizers.get(prefix, self._default_authorizer)
+        return self._provider_authorizers.get(provider_name, self._default_authorizer)
 
     async def _resolve_human(
         self, ask: "HitlAsk", state: "LoopState", ctx: "LoopContext", tool_call_id: str,

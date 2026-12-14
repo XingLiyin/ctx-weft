@@ -46,7 +46,7 @@ class _Tool(ToolCapabilityProvider):
         self.calls = 0
 
     def _cap(self):
-        return ToolCapability(id="fx:act", name="act", description="d", side_effects=True)
+        return ToolCapability(provider="fx", id="fx:act", name="act", description="d", side_effects=True)
 
     async def list(self, ctx): return [self._cap()]
     async def retrieve(self, ctx): return [self._cap()]

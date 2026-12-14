@@ -73,6 +73,7 @@ class _ExternalEffectTool(ToolCapabilityProvider):
 
     def capability(self) -> ToolCapability:
         return ToolCapability(
+            provider="probe",
             id="probe:record", name="record", description="Simulated external operation",
             side_effects=True,
             # 显式写出默认值：reviewed = core 绝不自行重跑（本例实际走无记录分支）

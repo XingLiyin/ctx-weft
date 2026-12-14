@@ -361,7 +361,8 @@ class MediaCapabilityProvider(ToolCapabilityProvider):
         self._providers = providers
 
     def capability(self) -> ToolCapability:
-        return ToolCapability(
+        cap = ToolCapability(
+            provider=self.name,
             id=GET_IMAGE_ID,
             name=GET_IMAGE,
             description=GET_IMAGE_DESCRIPTION,
@@ -371,6 +372,8 @@ class MediaCapabilityProvider(ToolCapabilityProvider):
             # 那条路弄复杂（spill 只作用于文本部分），没有任何收益。
             spillable=False,
         )
+        cap.qualified_name = self.qualify(cap)
+        return cap
 
     def _blob_available(self) -> bool:
         """memory blob store 是否可用——决定 `media:get_image` 是否对模型可见。

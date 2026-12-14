@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
-from ctx_weft.protocols.capability import Capability, qualify
+from ctx_weft.protocols.capability import Capability
 from ctx_weft.protocols.context import ProviderContext
 
 logger = logging.getLogger(__name__)
@@ -84,13 +84,13 @@ class CapabilityCache:
         """
         for cap in capabilities:
             self._global_by_name[cap.name] = cap
-            self._global_by_qualified[qualify(cap.id)] = cap
+            self._global_by_qualified[cap.qualified_name] = cap
 
     # ── 全局区的出口裁剪 ──────────────────────────────────────────────────────
 
     def _forbids(self, agent_id: str, cap: Capability | None) -> bool:
         """这个 agent 的模板是否禁用了这条能力。"""
-        return cap is not None and cap.id in (self._forbidden.get(agent_id) or ())
+        return cap is not None and cap.matches_policy(self._forbidden.get(agent_id) or set())
 
     def _globals_for(self, agent_id: str) -> list[Capability]:
         """全局区里对**这个 agent** 可见的那部分。
@@ -112,7 +112,7 @@ class CapabilityCache:
         values = self._global_by_qualified.values()
         if not forbidden:
             return list(values)
-        return [c for c in values if c.id not in forbidden]
+        return [c for c in values if not c.matches_policy(forbidden)]
 
     def put(
         self,
@@ -129,9 +129,9 @@ class CapabilityCache:
         落终态或整个会话分区逐出时回收。
         """
         seen_ids: set[str] = set()
-        seen_names: set[str] = set()
+        seen_names: set[str] = set(self._global_by_qualified)
         for cap in capabilities:
-            qname = qualify(cap.id)
+            qname = cap.qualified_name
             if cap.id in seen_ids or qname in seen_names:
                 raise DuplicateCapabilityName(
                     f"Duplicate capability id '{cap.id}' for agent {agent_id}"
@@ -146,7 +146,7 @@ class CapabilityCache:
         self._store[agent_id] = list(capabilities)
         for cap in capabilities:
             self._by_name[(agent_id, cap.name)] = cap          # bare: skill lookup / display
-            self._by_qualified[(agent_id, qualify(cap.id))] = cap  # qualified: LLM tool calls
+            self._by_qualified[(agent_id, cap.qualified_name)] = cap  # qualified: LLM tool calls
 
     def get(self, agent_id: str) -> list[Capability]:
         """获取 agent 的完整 capability 列表（per-agent 快照 + 全局控制工具）。
@@ -161,7 +161,7 @@ class CapabilityCache:
         if not globals_:
             return list(caps)
         seen = {c.id for c in caps}
-        return list(caps) + [c for c in globals_ if c.id not in seen]
+        return list(caps) + [c for c in globals_ if c.id not in seen and not self._forbids(agent_id, c)]
 
     def get_by_name(self, agent_id: str, name: str) -> Capability | None:
         """按裸名查找（skill 加载等内部路径）；per-agent miss 回退全局区（同样过模板禁用）。"""
@@ -192,13 +192,13 @@ class CapabilityCache:
         if hit is not None or not task_id:
             return hit
         return next(
-            (c for c in self._pinned.get(task_id, []) if qualify(c.id) == qualified_name),
+            (c for c in self._pinned.get(task_id, []) if c.qualified_name == qualified_name and not self._forbids(agent_id, c)),
             None,
         )
 
     # ── per-task pin 区 ───────────────────────────────────────────────────────
 
-    def pin(self, agent_id: str, task_id: str, caps: list[Capability]) -> None:
+    def pin(self, agent_id: str, task_id: str, caps: list[Capability], *, atomic: bool = False) -> None:
         """运行期把能力加进当前 task 的可用面（provider 的 `pin` 事件经 gateway 落到这里）。
 
         就地过 forbidden（模板禁用是硬边界，运行期绕不过去）；按 id 去重（重复 pin 同一个
@@ -208,15 +208,28 @@ class CapabilityCache:
         if not task_id or not caps:
             return
         forbidden = self._forbidden.get(agent_id) or set()
-        slot = self._pinned.setdefault(task_id, [])
+        slot = list(self._pinned.get(task_id, ()))
+        live = self.available(agent_id, task_id)
+        by_name = {c.qualified_name: c.id for c in live}
+        by_id = {c.id: (c.provider, c.qualified_name, c.binding_revision) for c in live}
+        for cap in caps:
+            if cap.matches_policy(forbidden):
+                continue
+            identity = (cap.provider, cap.qualified_name, cap.binding_revision)
+            if (by_name.setdefault(cap.qualified_name, cap.id) != cap.id
+                    or by_id.setdefault(cap.id, identity) != identity):
+                raise DuplicateCapabilityName(f"Conflicting pin for {cap.id!r}")
         existing = {c.id for c in slot}
         for cap in caps:
-            if cap.id in forbidden or cap.id in existing:
+            if cap.matches_policy(forbidden) or cap.id in existing:
                 continue
             slot.append(cap)
             existing.add(cap.id)
+        if atomic and (len(slot) > self.max_pins or any(c.matches_policy(forbidden) for c in caps)):
+            raise ValueError("Cannot pin the complete group")
         if len(slot) > self.max_pins:
             del slot[: len(slot) - self.max_pins]
+        self._pinned[task_id] = slot
 
     def clear_pins(self, task_id: str) -> None:
         """清掉该 task 的 pin。幂等（重复清、清不存在的 task 都安全）。
@@ -255,7 +268,7 @@ class CapabilityCache:
             caps.append(cap)
         if not task_id:
             return caps
-        return caps + [c for c in self._pinned.get(task_id, []) if c.id not in seen]
+        return caps + [c for c in self._pinned.get(task_id, []) if c.id not in seen and not self._forbids(agent_id, c)]
 
     def get_by_id(self, agent_id: str, capability_id: str) -> Capability | None:
         """按 id 查找。"""
@@ -273,7 +286,7 @@ class CapabilityCache:
         caps = self._store.pop(agent_id, [])
         for cap in caps:
             self._by_name.pop((agent_id, cap.name), None)
-            self._by_qualified.pop((agent_id, qualify(cap.id)), None)
+            self._by_qualified.pop((agent_id, cap.qualified_name), None)
 
     def get_by_kind(self, agent_id: str, kind: str) -> list[Capability]:
         return [c for c in self._store.get(agent_id, []) if c.kind == kind]

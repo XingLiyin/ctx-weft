@@ -115,6 +115,7 @@ class RecordingTool(ToolCapabilityProvider):
 
     def capability(self):
         return ToolCapability(
+            provider="probe",
             id="probe:record", name="record", description="Simulated operation",
             side_effects=True,
         )

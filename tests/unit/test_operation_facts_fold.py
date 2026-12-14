@@ -60,7 +60,7 @@ class _Tool(ToolCapabilityProvider):
         self._spillable, self._policy = spillable, policy
 
     def _cap(self):
-        return ToolCapability(id="fx:act", name="act", description="d",
+        return ToolCapability(provider="fx", id="fx:act", name="act", description="d",
                               side_effects=True, spillable=self._spillable,
                               recovery_policy=self._policy)
 

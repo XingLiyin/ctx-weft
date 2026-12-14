@@ -186,7 +186,7 @@ class DictAgentTemplateProvider(AgentCapabilityProvider):
 
     async def list(self, ctx) -> list[AgentCapability]:
         return [
-            AgentCapability(id=f"{self.name}:{t.id}", name=t.id, template_name=t.id)
+            AgentCapability(provider=self.name, id=f"{self.name}:{t.id}", name=t.id, template_name=t.id)
             for t in self._t.values()
         ]
 
@@ -313,13 +313,17 @@ class ToolCapabilityProvider(CapabilityProvider):
 @dataclass
 class ToolCapability(Capability):
     id: str            # 全局唯一，如 "builtin:bash_exec" / "mcp:fs:read_file"
-    name: str          # LLM tool_call 时用的短名
+    name: str          # Provider 内部短名
+    provider: str      # 必填关键字参数，传入 self.name
+    qualified_name: str  # 模型调用名，构造时默认取 qualify(id)
     kind: str = "tool"
     purposes: list[Purpose]   # ["act"] / ["observe"] / ["act", "compact"]
     description: str = ""
     input_schema: dict = {}   # JSON Schema
     side_effects: bool = False
 ```
+
+自定义 Provider 的 `list()` 和 `retrieve()` 应返回已填好来源和模型名称的 Capability。可以在构造时传入 `qualified_name`，也可以覆写 `qualify(capability)` 并在返回前写入 `cap.qualified_name = self.qualify(cap)`。引擎核对 `cap.provider` 和注册名，按 `cap.qualified_name` 匹配模型调用，再将原始 `cap.id` 交给 Provider。
 
 **CapabilityEvent** — invoke 流式返回：`kind ∈ {"progress","stdout","stderr","result","error"}`；
 最终结果放 `payload.content`，错误放 `payload.code` + `payload.message`。
@@ -439,7 +443,7 @@ class MyAgentTemplateProvider(AgentCapabilityProvider):
 
     async def list(self, ctx) -> list[AgentCapability]:
         return [
-            AgentCapability(id=f"{self.name}:{t.id}", name=t.id, template_name=t.id,
+            AgentCapability(provider=self.name, id=f"{self.name}:{t.id}", name=t.id, template_name=t.id,
                             description=t.metadata.get("description", ""), version=t.version)
             for t in self._store.values()
         ]
@@ -1087,7 +1091,7 @@ class DatabaseProvider(ToolCapabilityProvider):
 
     async def list(self, ctx) -> list[Capability]:
         return [ToolCapability(
-            id="database:query", name="database_query", purposes=["act"],
+            provider=self.name, id="database:query", name="database_query", purposes=["act"],
             description="Run a read-only SQL query.",
             input_schema={"type": "object",
                           "properties": {"sql": {"type": "string"}}, "required": ["sql"]},

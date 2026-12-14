@@ -14,6 +14,7 @@ capability provider，模型即可通过回读工具取回它存下的内容。�
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -112,7 +113,10 @@ class ResultsCapabilityProvider(ToolCapabilityProvider, SpillSink):
         pass  # 纯读取工具，无在途副作用可取消
 
     async def list(self, ctx: ProviderContext) -> list[Capability]:
-        return list(_RESULT_TOOLS.values())
+        return [
+            dataclasses.replace(cap, provider=self.name, qualified_name=self.qualify(cap))
+            for cap in _RESULT_TOOLS.values()
+        ]
 
     def invoke(
         self,

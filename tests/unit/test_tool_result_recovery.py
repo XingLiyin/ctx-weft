@@ -79,6 +79,7 @@ class _Big(ToolCapabilityProvider):
 
     def _cap(self):
         return ToolCapability(
+            provider="mcp:b",
             id="mcp:b:dump", name="dump", description="d", spillable=self._spillable)
 
     async def list(self, ctx): return [self._cap()]

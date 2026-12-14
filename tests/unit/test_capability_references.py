@@ -39,7 +39,7 @@ async def test_event_inputs_contain_only_capability_references():
 async def test_compile_lists_each_provider_once_and_uses_saved_order():
     inputs, state, ctx, _ = await setup()
     provider = ctx.assembler.deps.capability_provider_index["test"]
-    extra = ToolCapability(id="test:extra", name="extra", purposes=["act"])
+    extra = ToolCapability(provider="test", id="test:extra", name="extra", purposes=["act"])
     provider.capabilities.insert(0, extra)
     provider.retrieve = AsyncMock(side_effect=AssertionError("must not reselect capabilities"))
     prompt = await ctx.assembler.compile(inputs, template=state.extra["template"],
@@ -133,9 +133,9 @@ async def test_gateway_preserves_unlisted_pin_ref_but_sends_no_definition(caplog
 
     inputs, state, ctx, events = await setup()
     ctx.capability_cache = CapabilityCache()
-    ctx.capability_cache.put("a", [ToolCapability(id="test:read", name="read", purposes=["act"])])
+    ctx.capability_cache.put("a", [ToolCapability(provider="test", id="test:read", name="read", purposes=["act"])])
     ctx.capability_cache.pin("a", "t", [
-        ToolCapability(id="test:expired", name="expired", purposes=["act"])])
+        ToolCapability(provider="test", id="test:expired", name="expired", purposes=["act"])])
     request = await build_llm_request(ctx, state, inputs)
     assert [t.name for t in request.tools] == ["test__read"]
     assert request.capability_errors[0]["id"] == "test:expired"

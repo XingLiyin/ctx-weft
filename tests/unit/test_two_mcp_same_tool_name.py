@@ -27,7 +27,7 @@ class _Server(ToolCapabilityProvider):
         self.hit = False
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id=f"mcp:{self._server}:search", name="search", description="s")
+        return ToolCapability(provider=self.name, id=f"mcp:{self._server}:search", name="search", description="s")
 
     async def list(self, ctx): return [self._cap()]
     async def retrieve(self, ctx): return [self._cap()]

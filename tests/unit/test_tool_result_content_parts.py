@@ -59,7 +59,7 @@ class _Prov(ToolCapabilityProvider):
         self._spillable = spillable
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id="mcp:t:go", name="go", description="d", spillable=self._spillable)
+        return ToolCapability(provider="mcp:t", id="mcp:t:go", name="go", description="d", spillable=self._spillable)
 
     async def list(self, ctx): return [self._cap()]
     async def retrieve(self, ctx): return [self._cap()]

@@ -53,8 +53,8 @@ class _ToolProvider(ToolCapabilityProvider):
 
     def _caps(self):
         return [
-            ToolCapability(id="mcp:t:a", name="a", description=""),
-            ToolCapability(id="mcp:t:b", name="b", description=""),
+            ToolCapability(provider="mcp:t", id="mcp:t:a", name="a", description=""),
+            ToolCapability(provider="mcp:t", id="mcp:t:b", name="b", description=""),
         ]
 
     async def list(self, ctx): return self._caps()

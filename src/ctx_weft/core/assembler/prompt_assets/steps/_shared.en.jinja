@@ -38,8 +38,7 @@ When {{ action }} these {{ noun_plural }}, prefix the {{ noun }} name with `{{ g
 
 {% macro before(message, slots, ctx) -%}
 {% if "directive_before" in slots and ctx.directive %}{{ directive(ctx.directive) }}{{ "\n\n---\n\n" }}{% endif -%}
-{% if "context" in slots and ctx.title %}## Current Task
-{{ ctx.task_ref }}{% if ctx.description %}{{ "\n" }}{{ ctx.description }}{% endif %}{{ "\n\n" }}{% endif -%}
+{% if "context" in slots and ctx.title %}{{ task_context(ctx) }}{{ "\n\n" }}{% endif -%}
 {% if "input" in slots %}## Current Message
 {% elif "opening" in slots %}## Opening Message
 {% endif -%}
@@ -51,13 +50,9 @@ When {{ action }} these {{ noun_plural }}, prefix the {{ noun }} name with `{{ g
 {% if "resources" in slots and ctx.capability_sections %}{{ "\n\n" }}{{ capabilities(ctx.capability_sections) }}{% endif -%}
 {%- endmacro %}
 
-{% macro fresh(ctx) -%}
+{% macro task_context(ctx) -%}
 {% if ctx.title %}## Current Task
 {{ ctx.task_ref }}{% if ctx.description %}{{ "\n" }}{{ ctx.description }}{% endif %}{% endif -%}
-{% if ctx.user_prompt %}{% if ctx.title %}{{ "\n\n" }}{% endif %}## Current Message
-{{ ctx.user_prompt }}
-
-（Reply in the same language as the Current Message above.）{% endif -%}
 {%- endmacro %}
 
 {% macro history_before(item) -%}

@@ -400,13 +400,12 @@ class ContextAssembler:
 
     async def _load_skill_definition(self, inputs, resolved, errors):
         from ctx_weft.core.assembler.context import json_value
-        from ctx_weft.protocols.capability import qualify
 
         if inputs.purpose != "act" or not inputs.skill_name:
             return {}
         for ref in inputs.capabilities:
             cap = resolved.get((ref["provider"], ref["id"]))
-            if cap is None or cap.kind != "skill" or qualify(cap.id) != inputs.skill_name:
+            if cap is None or cap.kind != "skill" or cap.qualified_name != inputs.skill_name:
                 continue
             provider = self.deps.capability_provider_index[ref["provider"]]
             try:

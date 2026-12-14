@@ -38,6 +38,7 @@ class _Echo(ToolCapabilityProvider):
 
     def _cap(self) -> ToolCapability:
         return ToolCapability(
+            provider="mcp:a",
             id="mcp:a:search", name="search", description="s",
             input_schema=self._schema,
         )

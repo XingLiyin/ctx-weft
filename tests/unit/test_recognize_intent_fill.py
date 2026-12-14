@@ -64,7 +64,7 @@ def _state(bound):
 
 async def test_fills_metadata_via_tool_call():
     args = {"title": "Build the thing", "description": "A clear description", "session_goal": "Ship it"}
-    cap = ToolCapability(id="cap1", name="update_task_metadata", purposes=["recognize_intent"])
+    cap = ToolCapability(provider="control", id="cap1", name="update_task_metadata", purposes=["recognize_intent"])
 
     emitted = []
 
@@ -126,7 +126,7 @@ async def test_skips_when_no_metadata_tool_in_bound_set():
 async def test_completed_payload_carries_usage():
     """意图识别的 LLM 开销此前无账可查——usage 透进 COMPLETED payload（只透出不记账）。"""
     args = {"title": "T", "description": "D", "session_goal": "G"}
-    cap = ToolCapability(id="cap1", name="update_task_metadata", purposes=["recognize_intent"])
+    cap = ToolCapability(provider="control", id="cap1", name="update_task_metadata", purposes=["recognize_intent"])
 
     emitted = []
 

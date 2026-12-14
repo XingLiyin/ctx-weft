@@ -139,6 +139,7 @@ class _EchoToolProvider(ToolCapabilityProvider):
 
     def capability(self) -> ToolCapability:
         return ToolCapability(
+            provider=self.name,
             id=_ECHO_ID, name="echo", description="Echo a fixed line of text.",
             input_schema={"type": "object", "properties": {}}, side_effects=False,
             spillable=False,

@@ -61,13 +61,38 @@ def test_fresh_actor_reads_resources_before_the_current_message(locale):
     text, builder = render(locale, "act", tool_names=("ask_user",), knowledge=[{
         "kind": "reference", "id": "previous", "position": 1, "metadata": {"source": "similar_tasks"},
         "document": {"content": similar},
+    }], references=[{
+        "kind": "background", "id": "state", "position": 0, "metadata": {}, "content": "workspace state",
     }])
-    assert (text.index("## Current Task") < text.index("## Capabilities") < text.index(similar)
+    assert (text.index("## Capabilities") < text.index("workspace state")
+            < text.index(similar) < text.index("## Current Task")
             < text.index("## Current Message") < text.index("do the work"))
     budget = builder.build(100_000).token_count - 100
     trimmed, = builder.build(budget).messages
     assert "Previous task" not in trimmed.content
+    assert "workspace state\n\n## Current Task" in trimmed.content
     assert "## Capabilities" in trimmed.content and "## Current Message\ndo the work" in trimmed.content
+
+
+@pytest.mark.parametrize("locale", ("en", "zh"))
+@pytest.mark.parametrize("purpose", ("act", "observe", "compact", "recognize_intent"))
+def test_workspace_background_is_trimmable_before_current_input_and_keeps_system_stable(locale, purpose):
+    template = NS(identity={"act": NS(text="stable identity")})
+    for body in ("", "first workspace revision", "second workspace revision"):
+        _, builder = render(locale, purpose, template=template, references=[{
+            "kind": "background", "id": "state", "position": 0, "metadata": {}, "content": body,
+        }])
+        prompt = builder.build(100_000)
+        assert prompt.system == "stable identity"
+        current, = [m for m in prompt.messages if m.role == "user" and "do the work" in m.content]
+        assert current.content.count("## Project Background") == int(bool(body))
+        if body:
+            assert f"## Project Background\n\n{body}\n\n## Current Task\n" in current.content
+            assert current.content.index("## Current Task") < current.content.index("## Current Message\ndo the work")
+            trimmed = builder.build(prompt.token_count - 1)
+            assert trimmed.system == prompt.system
+            assert "## Project Background" not in str(trimmed.messages)
+            assert any("## Current Message\ndo the work" in m.content for m in trimmed.messages)
 
 
 @pytest.mark.parametrize("locale", ("en", "zh"))

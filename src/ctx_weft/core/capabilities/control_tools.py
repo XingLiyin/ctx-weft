@@ -9,6 +9,7 @@ report_observation 仅回传结构化数据，由 ObserveStep 处理判决与结
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import logging
 from collections.abc import AsyncIterator, Callable
@@ -140,6 +141,7 @@ def control_tool(*, purposes: list[Purpose], input_schema: dict[str, Any] | None
     def decorator(fn: Callable[..., ControlResult]) -> Callable[..., ControlResult]:
         first_line = (fn.__doc__ or "").strip().split("\n")[0].strip()
         cap = ToolCapability(
+            provider=PROVIDER_NAME,
             id=f"{PROVIDER_NAME}:{fn.__name__}",
             name=fn.__name__,
             kind="tool",
@@ -496,7 +498,10 @@ class ControlCapabilityProvider(ToolCapabilityProvider, SessionScopedCapabilityP
         self._sessions.pop(session_id, None)
 
     async def list(self, ctx: ProviderContext) -> list[ToolCapability]:
-        return [cap for cap, _ in _CONTROL_TOOLS.values()]
+        return [
+            dataclasses.replace(cap, provider=self.name, qualified_name=self.qualify(cap))
+            for cap, _ in _CONTROL_TOOLS.values()
+        ]
 
     def invoke(
         self,

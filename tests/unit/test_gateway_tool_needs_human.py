@@ -52,7 +52,7 @@ class _AsksThenResumes(ToolCapabilityProvider):
         self.applied_with = None
 
     async def list(self, ctx):
-        return [ToolCapability(id="deploy:apply", name="apply", description="deploy")]
+        return [ToolCapability(provider="deploy", id="deploy:apply", name="apply", description="deploy")]
 
     async def retrieve(self, ctx):
         return await self.list(ctx)
@@ -89,7 +89,7 @@ class _AsksAsResult(ToolCapabilityProvider):
     name = "control"
 
     async def list(self, ctx):
-        return [ToolCapability(id="control:ask_user", name="ask_user", description="ask")]
+        return [ToolCapability(provider="control", id="control:ask_user", name="ask_user", description="ask")]
 
     async def retrieve(self, ctx):
         return await self.list(ctx)
@@ -114,7 +114,7 @@ class _AsksButNotResumable(ToolCapabilityProvider):
     name = "broken"
 
     async def list(self, ctx):
-        return [ToolCapability(id="broken:x", name="x", description="broken")]
+        return [ToolCapability(provider="broken", id="broken:x", name="x", description="broken")]
 
     async def retrieve(self, ctx):
         return await self.list(ctx)
@@ -136,9 +136,9 @@ class _AsksButNotResumable(ToolCapabilityProvider):
 
 
 _CAPS_BY_PROVIDER: dict[type, ToolCapability] = {
-    _AsksThenResumes: ToolCapability(id="deploy:apply", name="apply", description="deploy"),
-    _AsksAsResult: ToolCapability(id="control:ask_user", name="ask_user", description="ask"),
-    _AsksButNotResumable: ToolCapability(id="broken:x", name="x", description="broken"),
+    _AsksThenResumes: ToolCapability(provider="deploy", id="deploy:apply", name="apply", description="deploy"),
+    _AsksAsResult: ToolCapability(provider="control", id="control:ask_user", name="ask_user", description="ask"),
+    _AsksButNotResumable: ToolCapability(provider="broken", id="broken:x", name="x", description="broken"),
 }
 
 

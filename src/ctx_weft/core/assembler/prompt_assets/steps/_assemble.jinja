@@ -3,10 +3,7 @@ This is the shared executable step program, not model-visible prose. Python supp
 semantic facts; this file owns placement, order, priorities and required content.
 #}
 {% do prompt.system(ctx.soul, priority=0, required=true, group="identity") %}
-{% if ctx.project_background %}
-  {% set background = ("\n\n---\n\n" if ctx.soul else "") ~ "## Project Background\n\n" ~ ctx.project_background %}
-  {% do prompt.system(background, priority=1, group="background") %}
-{% endif %}
+{% set background = "## Project Background\n\n" ~ ctx.project_background if ctx.project_background else "" %}
 
 {% import "steps/_history.jinja" as history_program %}
 {% set state = namespace(anchor_ref=none, latest_ref=none, first_user_ref=none,
@@ -14,10 +11,9 @@ semantic facts; this file owns placement, order, priorities and required content
     fresh_ref=none, resume_ref=none, standalone_cap_ref=none, history=[]) %}
 {% do history_program.emit(prompt, history, task_history, history_trees, state, shared, expand=purpose == "compact") %}
 
-{% set fresh_act_input = purpose == "act" and not user_prompt_in_memory and ctx.user_prompt %}
 {% if not user_prompt_in_memory %}
   {% set state.fresh_ref = prompt.user(
-      ctx.user_prompt if fresh_act_input else shared.fresh(ctx), priority=0, required=true, merge=false,
+      ctx.user_prompt or shared.task_context(ctx), priority=0, required=true, merge=false,
       group="current-task"
   ) %}
   {% if state.fresh_ref %}
@@ -44,7 +40,8 @@ semantic facts; this file owns placement, order, priorities and required content
 
 {% set directive_ref = state.anchor_ref or state.last_user_ref if purpose == "act" else state.first_user_ref %}
 {% set source_ref = state.anchor_ref or state.last_user_ref %}
-{% set resource_ref = state.fresh_ref if fresh_act_input else source_ref %}
+{% set resource_ref = state.fresh_ref if purpose == "act" and state.fresh_ref and ctx.user_prompt else source_ref %}
+{% set current_ref = (state.latest_ref if user_prompt_in_memory else state.fresh_ref) or state.resume_ref %}
 {% set cap_ref = resource_ref if ctx.capability_sections else none %}
 {% set similar_tasks = source_blocks | selectattr("kind", "equalto", "reference")
     | selectattr("metadata.source", "defined") | selectattr("metadata.source", "equalto", "similar_tasks") | list %}
@@ -56,32 +53,35 @@ semantic facts; this file owns placement, order, priorities and required content
 {% for item in state.history %}
   {% set base_priority = 0 if item.current_prompt else item.priority %}
   {% set base_slots = [] %}
-  {% set fresh_input = fresh_act_input and item.ref == state.fresh_ref %}
-  {% if fresh_input or (user_prompt_in_memory and item.ref == state.anchor_ref) %}
-    {% if purpose == "act" %}
-      {% do prompt.before(item.ref, shared.before(item, ["context"], ctx),
-          priority=base_priority, required=item.current_prompt) %}
-    {% else %}
-      {% do base_slots.append("context") %}
-    {% endif %}
-    {% if not fresh_input and state.anchor_ref != state.latest_ref %}{% do base_slots.append("opening") %}{% endif %}
-  {% endif %}
-  {% if fresh_input or (user_prompt_in_memory and item.ref == state.latest_ref) %}{% do base_slots.append("input") %}{% endif %}
-  {% if purpose == "act" and item.ref == resource_ref %}
-    {% if cap_ref %}
-      {% do prompt.before(item.ref, shared.capabilities(ctx.capability_sections) ~ "\n\n",
-          priority=capabilities_priority) %}
-    {% endif %}
-    {% for source in similar_tasks %}
-      {% do prompt.before(item.ref, source.content ~ "\n\n", priority=7,
-          group=source.group, timestamp=source.timestamp) %}
-    {% endfor %}
-  {% endif %}
   {% if item.ref == directive_ref and purpose != "act" %}
     {% set directive_slots = ["directive_before"] %}
     {% do prompt.before(
         item.ref, shared.before(item, directive_slots, ctx), priority=directive_priority
     ) %}
+  {% endif %}
+  {# Task context stays with the opening request when a follow-up becomes current. #}
+  {% set fresh_input = item.ref == state.fresh_ref and ctx.user_prompt %}
+  {% if fresh_input or (user_prompt_in_memory and item.ref == state.anchor_ref) %}
+    {% do base_slots.append("context") %}
+  {% endif %}
+  {% if fresh_input or (user_prompt_in_memory and item.ref == state.latest_ref) %}
+    {% do base_slots.append("input") %}
+  {% elif user_prompt_in_memory and item.ref == state.anchor_ref %}
+    {% do base_slots.append("opening") %}
+  {% endif %}
+  {% if purpose == "act" and item.ref == cap_ref %}
+    {% do prompt.before(item.ref, shared.capabilities(ctx.capability_sections) ~ "\n\n",
+        priority=capabilities_priority) %}
+  {% endif %}
+  {# Keep workspace state and similar tasks separately trimmable above the latest input. #}
+  {% if background and item.ref == current_ref %}
+    {% do prompt.before(item.ref, background ~ "\n\n", priority=1, group="background") %}
+  {% endif %}
+  {% if purpose == "act" and item.ref == current_ref %}
+    {% for source in similar_tasks %}
+      {% do prompt.before(item.ref, source.content ~ "\n\n", priority=7,
+          group=source.group, timestamp=source.timestamp) %}
+    {% endfor %}
   {% endif %}
   {% do prompt.before(
       item.ref, shared.before(item, base_slots, ctx),
@@ -141,7 +141,10 @@ semantic facts; this file owns placement, order, priorities and required content
   {% endif %}
 {% endif %}
 
-{% if purpose == "act" and not resource_ref %}
+{% if background and not current_ref %}
+  {% set state.last_ref = prompt.user(background, priority=1, merge=false, group="background") %}
+{% endif %}
+{% if purpose == "act" and not current_ref %}
   {% for source in similar_tasks %}
     {% set ref = prompt.user(source.content, priority=7, merge=false, group=source.group) %}
     {% if ref %}{% set state.last_ref = ref %}{% endif %}

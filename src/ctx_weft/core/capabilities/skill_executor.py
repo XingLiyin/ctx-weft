@@ -10,6 +10,7 @@ runtime-injected 参数（ctx / skill_provider / skill_name）通过 _SKIP 排�
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import logging
 from collections.abc import AsyncIterator, Callable
@@ -61,6 +62,7 @@ def skill_executor_tool(fn: Callable | None = None, *, spillable: bool = True) -
         return lambda f: skill_executor_tool(f, spillable=spillable)
     first_line = (fn.__doc__ or "").strip().split("\n")[0].strip()
     cap = ToolCapability(
+        provider=PROVIDER_NAME,
         id=f"{PROVIDER_NAME}:{fn.__name__}",
         name=fn.__name__,
         kind="tool",
@@ -171,8 +173,14 @@ class SkillExecutorCapabilityProvider(ToolCapabilityProvider):
             try:
                 for cap in await p.list(ctx):
                     if isinstance(cap, SkillCapability):
-                        if qualify(cap.id) == skill_ref:
-                            matches.append((p, cap.name))
+                        cap.validate_for(p.name)
+                        if cap.qualified_name != skill_ref:
+                            continue
+                        if cap.requires_retrieval:
+                            key = (p.name, cap.id, skill_ref, cap.binding_revision)
+                            if key not in ctx.extra.get("_bound_skills", ()) or not await p.validate_binding(cap, ctx):
+                                continue
+                        matches.append((p, cap.name))
             except Exception:
                 logger.exception("SkillExecutorCapabilityProvider: skill discovery failed for %s", p.name)
                 raise
@@ -183,7 +191,10 @@ class SkillExecutorCapabilityProvider(ToolCapabilityProvider):
     # ── ToolCapabilityProvider ────────────────────────────────────────────────
 
     async def list(self, ctx: ProviderContext) -> list[Capability]:
-        return [cap for cap, *_ in _SKILL_EXECUTOR_TOOLS.values()]
+        return [
+            dataclasses.replace(cap, provider=self.name, qualified_name=self.qualify(cap))
+            for cap, *_ in _SKILL_EXECUTOR_TOOLS.values()
+        ]
 
     def invoke(
         self,

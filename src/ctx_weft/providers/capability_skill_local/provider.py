@@ -143,16 +143,19 @@ class LocalSkillCapabilityProvider(ShellSkillCapabilityProvider):
     # ── Level 1：list ─────────────────────────────────────────────────────────
 
     async def list(self, ctx: ProviderContext) -> list[Capability]:
-        return [
-            SkillCapability(
-                id=f"{PROVIDER_NAME}:{e.meta.name}",
+        caps = []
+        for e in self._get_index().values():
+            cap = SkillCapability(
+                provider=self.name,
+                id=f"{self.name}:{e.meta.name}",
                 name=e.meta.name,
                 description=e.meta.description,
                 triggers=e.meta.triggers,
                 version=e.meta.version,
             )
-            for e in self._get_index().values()
-        ]
+            cap.qualified_name = self.qualify(cap)
+            caps.append(cap)
+        return caps
 
     async def describe(self, ctx: ProviderContext) -> CapabilityProviderInfo:
         return CapabilityProviderInfo(
@@ -175,7 +178,7 @@ class LocalSkillCapabilityProvider(ShellSkillCapabilityProvider):
         try:
             _, body = load_skill_md(entry.skill_dir)
             return SkillDefinition(
-                skill_id=f"{PROVIDER_NAME}:{skill_name}",
+                skill_id=f"{self.name}:{skill_name}",
                 skill_name=skill_name,
                 instructions=body,
             )

@@ -22,6 +22,7 @@ from ctx_weft.protocols.capability import CapabilityEvent, SkillCapability, Tool
 
 def _tool(cid: str, name: str = "", purposes: list[str] | None = None) -> ToolCapability:
     return ToolCapability(
+        provider=cid.rsplit(":", 1)[0],
         id=cid,
         name=name or cid.rsplit(":", 1)[-1],
         description=f"desc of {cid}",
@@ -128,7 +129,7 @@ def test_build_llm_tools_filters_by_purpose_and_kind() -> None:
     caps = [
         _tool("mcp:a:act_only", purposes=["act"]),
         _tool("mcp:a:observe_only", purposes=["observe"]),
-        SkillCapability(id="local_skill:pdf", name="pdf", description="d", purposes=["act"]),
+        SkillCapability(provider="local_skill", id="local_skill:pdf", name="pdf", description="d", purposes=["act"]),
     ]
     names = [t.name for t in build_llm_tools(caps, "act")]
     assert names == ["mcp__a__act_only"]           # skill 不进工具面，observe 专属被 purpose 挡掉
@@ -211,7 +212,7 @@ async def test_live_tool_surface_matches_pre_refactor_pipeline() -> None:
             return [
                 _tool("mcp:github:create_issue", purposes=["act"]),
                 _tool("mcp:github:danger", purposes=["act"]),        # 模板 forbidden
-                SkillCapability(id="mcp:github:doc", name="doc", description="d"),  # 非 tool
+                SkillCapability(provider="mcp:github", id="mcp:github:doc", name="doc", description="d"),  # 非 tool
             ]
 
         async def describe(self, ctx):

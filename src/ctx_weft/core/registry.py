@@ -36,6 +36,7 @@ class ProviderRegistry:
         self._memory: MemoryProvider | None = None
         self._knowledge: list[tuple[int, KnowledgeProvider]] = []  # (priority, provider)
         self._capabilities: list[CapabilityProvider] = []
+        self._registered_auth_keys: dict[str, tuple[set[str], set[str]]] = {}
         self._capability_authorizers: dict[str, Authorizer] = {}  # provider_name or capability_id → Authorizer
         #: 重跑授权（spec: tool-operations）——**独立通道**，与事前授权分开注册。
         #: 两个问题不同、时刻不同：authorize 每次调用都问，authorize_rerun 只在崩溃恢复
@@ -80,6 +81,10 @@ class ProviderRegistry:
         rerun_authorizer: "RerunAuthorizer | None" = None,
         tool_rerun_authorizers: "dict[str, RerunAuthorizer] | None" = None,
     ) -> None:
+        if any(p.name == provider.name for p in self._capabilities):
+            raise ValueError(f"Duplicate capability provider {provider.name!r}")
+        self._registered_auth_keys[provider.name] = (
+            set(tool_authorizers or {}), set(tool_rerun_authorizers or {}))
         self._capabilities.append(provider)
         if authorizer is not None:
             self._capability_authorizers[provider.name] = authorizer
@@ -97,10 +102,10 @@ class ProviderRegistry:
     def deregister_capability(self, provider_name: str) -> bool:
         before = len(self._capabilities)
         self._capabilities = [p for p in self._capabilities if p.name != provider_name]
-        prefix = provider_name + ":"
-        for reg in (self._capability_authorizers, self._capability_rerun_authorizers):
-            for key in [k for k in reg if k == provider_name or k.startswith(prefix)]:
-                del reg[key]
+        keys = self._registered_auth_keys.pop(provider_name, (set(), set()))
+        for reg, owned in zip((self._capability_authorizers, self._capability_rerun_authorizers), keys):
+            for key in owned | {provider_name}:
+                reg.pop(key, None)
         return len(self._capabilities) < before
 
     def get_capability_providers(self) -> list[CapabilityProvider]:

@@ -23,7 +23,7 @@ from ctx_weft.providers.memory.in_memory import InMemoryMemoryProvider
 
 
 def test_toolcapability_spillable_defaults_true():
-    cap = ToolCapability(id="x:a", name="a")
+    cap = ToolCapability(provider="x", id="x:a", name="a")
     assert cap.spillable is True
 
 
@@ -49,7 +49,7 @@ class _Big(ToolCapabilityProvider):
         self._spillable = spillable
 
     def _cap(self):
-        return ToolCapability(id=f"{self.name}:dump", name="dump", description="d", spillable=self._spillable)
+        return ToolCapability(provider=self.name, id=f"{self.name}:dump", name="dump", description="d", spillable=self._spillable)
 
     async def list(self, ctx): return [self._cap()]
     async def retrieve(self, ctx): return [self._cap()]

@@ -28,7 +28,7 @@ class _WorkTool(ToolCapabilityProvider):
     name = "work"
 
     async def list(self, ctx):
-        return [ToolCapability(id="work:advance", name="advance", description="Advance the work",
+        return [ToolCapability(provider="work", id="work:advance", name="advance", description="Advance the work",
                                purposes=["act"], side_effects=False)]
 
     async def retrieve(self, ctx):

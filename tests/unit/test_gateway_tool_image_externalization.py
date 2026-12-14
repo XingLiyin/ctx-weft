@@ -56,7 +56,7 @@ class _Prov(ToolCapabilityProvider):
         self._parts = parts
 
     def _cap(self) -> ToolCapability:
-        return ToolCapability(id="mcp:shot:go", name="go", description="d")
+        return ToolCapability(provider="mcp:shot", id="mcp:shot:go", name="go", description="d")
 
     async def list(self, ctx): return [self._cap()]
     async def retrieve(self, ctx): return [self._cap()]
