@@ -62,6 +62,8 @@ class CapabilityCache:
     # 不同：_store 按 agent 存、每个 run 重写重逐（put/evict），pin 按 task 存、要跨同一 task 的
     # 多次 run（retry）活着。混进 _store 就等于「每次 retry 丢光刚发现的工具」。
     _pinned: dict[str, list[Capability]] = field(default_factory=dict)
+    # Singleton groups represent independent pins. Shared members use one slot.
+    _pin_groups: dict[str, set[frozenset[str]]] = field(default_factory=dict)
     # agent_id → 模板 forbidden 的 capability id。put() 时记下，两处据此挡回——
     # 模板的禁用是硬边界，谁都不能绕过它：
     #   · pin()      —— 运行期加进来的能力不走解析路径，只有这里挡得住。
@@ -229,7 +231,55 @@ class CapabilityCache:
             raise ValueError("Cannot pin the complete group")
         if len(slot) > self.max_pins:
             del slot[: len(slot) - self.max_pins]
-        self._pinned[task_id] = slot
+        groups = set(self._pin_groups.get(task_id, ()))
+        added = frozenset(c.id for c in caps if not c.matches_policy(forbidden))
+        if atomic:
+            groups.add(added)
+        else:
+            groups.update(frozenset((cid,)) for cid in added)
+        self._retain_complete(task_id, slot, groups)
+
+    def _retain_complete(self, task_id, slot, groups):
+        ids = {cap.id for cap in slot}
+        complete = {g for g in groups if g and g <= ids}
+        retained = set().union(*complete)
+        self._pin_groups[task_id] = complete
+        self._pinned[task_id] = [c for c in slot if c.id in retained]
+
+    async def revalidate_pins(self, agent_id, task_id, ctx, *, owners, forbidden=None, selected=()):
+        """Only keep pins that can be proved against this execution's owners."""
+        slot = self._pinned.get(task_id)
+        if not slot:
+            return
+        if forbidden is None:
+            forbidden = self._forbidden.get(agent_id, set())
+        by_name = {c.qualified_name: c.id for c in selected}
+        by_id = {c.id: c for c in selected}
+        listings = {}
+        valid = []
+        for old in slot:
+            if old.provider not in listings:
+                owner = owners.get(old.provider)
+                try:
+                    listings[old.provider] = await owner.list(ctx) if owner else ()
+                except Exception:
+                    logger.warning("Cannot revalidate pins from %s", old.provider, exc_info=True)
+                    listings[old.provider] = ()
+            rows = [c for c in listings[old.provider] if c.id == old.id]
+            if len(rows) != 1:
+                continue
+            cap = rows[0]
+            cap.validate_for(old.provider)
+            def identity(c):
+                return c.provider, c.kind, c.qualified_name, c.binding_revision
+            if (identity(cap) != identity(old) or cap.matches_policy(forbidden)
+                    or by_name.get(cap.qualified_name, cap.id) != cap.id
+                    or identity(by_id.get(cap.id, cap)) != identity(cap)):
+                continue
+            valid.append(cap)
+        # Another action can pin/clear while discovery is awaiting I/O.
+        if self._pinned.get(task_id) is slot:
+            self._retain_complete(task_id, valid, self._pin_groups.get(task_id, ()))
 
     def clear_pins(self, task_id: str) -> None:
         """清掉该 task 的 pin。幂等（重复清、清不存在的 task 都安全）。
@@ -245,6 +295,7 @@ class CapabilityCache:
         max_pins 条，且随 CapabilityCache 本身（per-session）一起回收，故按已知边界接受。
         """
         self._pinned.pop(task_id, None)
+        self._pin_groups.pop(task_id, None)
 
     def available(self, agent_id: str, task_id: str) -> list[Capability]:
         """该 agent 在本 task 下的完整可用面：**全局控制工具 → per-agent 快照 → 本 task 的 pin**，

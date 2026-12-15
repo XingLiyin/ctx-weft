@@ -41,6 +41,9 @@ from ctx_weft.protocols.capability import (
     ToolCapabilityProvider,
 )
 from ctx_weft.protocols.context import Citation, ProviderContext
+from ctx_weft.protocols.providers import (
+    ProviderResolver, ProviderSet, ToolRegistration,
+)
 from ctx_weft.protocols.content import BLOB_REF_PREFIX, ContentPart, ImagePart, TextPart
 from ctx_weft.protocols.events import (
     EVENT_TYPES,
@@ -212,6 +215,9 @@ __all__ = [
     "Citation",
     "ImagePart",
     "ProviderContext",
+    "ProviderResolver",
+    "ProviderSet",
+    "ToolRegistration",
     "TextPart",
     # LLM — adapter 契约
     "LLMCallError",

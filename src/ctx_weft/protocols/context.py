@@ -5,9 +5,12 @@ Text and image content is defined in protocols.content.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .capability import CapabilityProvider
 
 # ── Citation（KnowledgeDoc 引用信息）────────────────────────────────────────────
 
@@ -49,3 +52,19 @@ class ProviderContext:
     skill_name: str = ""  # 供 SkillExecutorCapabilityProvider 读取
     extra: dict[str, Any] = field(default_factory=dict)
     binding_revision: str = ""  # execution version of the selected tool, set by gateway
+
+    @property
+    def capability_providers(self) -> tuple[CapabilityProvider, ...]:
+        """Ordered execution members. Empty before resolution or after release."""
+        # Keep the runtime binding out of dataclass fields, repr and asdict.
+        ref = getattr(self, "_resolved_ref", None)
+        resolved = ref() if ref is not None else None
+        return resolved.providers if resolved is not None else ()
+
+    def derive(self, **changes) -> ProviderContext:
+        """Make a call context without carrying membership across execution scopes."""
+        child = replace(self, **changes)
+        scope = ("tenant_id", "session_id", "task_id", "agent_id", "agent_template_id")
+        if all(getattr(self, k) == getattr(child, k) for k in scope):
+            child._resolved_ref = getattr(self, "_resolved_ref", None)
+        return child

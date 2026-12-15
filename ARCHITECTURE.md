@@ -42,7 +42,7 @@ Step -> ContextAssembler -> PromptContext -> Jinja + PromptBuilder -> LLMRequest
 | 组件 / 源码 | 所有权与边界 |
 | --- | --- |
 | `core/runtime.py` / `CtxWeftRuntime` | 命令入口、会话锁、构造接线、初始化、装填、停止、查询和实例关闭；宿主通过公开入口调用 |
-| `core/registry.py` / `ProviderRegistry` | Memory 单实例、Capability 集合、按优先级的 Knowledge、LLM resolver、鉴权器和两类 blob store |
+| `core/registry.py` / `ProviderRegistry` | Memory 单实例、静态 Capability 注册、可选 ProviderResolver 和执行级注册合并、按优先级的 Knowledge、LLM resolver、鉴权器和两类 blob store |
 | `core/orchestrator/lifecycle/agent_manager.py` / ALM | Agent 身份、状态、当前任务、模型选择；instantiate 创建并发事件，materialize 构造执行对象，load 重放已有事实 |
 | `core/orchestrator/lifecycle/template_lookup.py` | 模板限定 ID 的解析；模板只经 AgentCapabilityProvider 进入引擎 |
 | `core/orchestrator/lifecycle/session_registry.py` | 会话成员与 TaskManager 工厂；不持有聊天产品展示状态 |
@@ -139,7 +139,13 @@ Observe 继续决定是否折段并生成报告，以固定观察输入调用 `f
 用户边界与已有摘要；它和跨多段的 `fold_current` 是不同操作。收尾创建和报告回填仍在
 现有 `task_memory_fold.py` / Finalize 路径，不在这次迁移中顺带改造。
 
-运行时已有 LoopContext.memory；传入 provider 的 ProviderContext 仅携带身份和作用域。
+运行时通过 `LoopContext.memory` 访问 Memory。`ResolvedProviders` 直接持有成员元组、名称索引和授权策略。Provider 通过只读属性 `ctx.capability_providers` 获取本次执行的同一成员元组。Runtime 内部用 `resolved.by_name` 复核 pin。名称索引和授权策略留在引擎内。
+
+`ProviderContext` 通过弱引用关联执行结果，关联不参与持久化。同一作用域内通过 `ctx.derive(...)` 派生调用上下文时沿用成员。解析前、跨作用域派生或结果释放后，该属性返回空元组。
+
+宿主可在 `ProviderRegistry` 上登记一个 `ProviderResolver`，以 `ProviderSet` 返回本次附加的 `ToolRegistration`。Runtime 在任务派发、独立 Observe 和手动压缩入口调用 `resolve(ctx)`，合并静态成员、动态成员和策略。执行中的 Prepare、工具授权、调用和恢复共享同一个只读结果。解析失败或重名时终止本次装配。未登记 Resolver 的宿主继续使用静态成员。资源权限、连接和复用策略由宿主解释。
+
+每次 Prepare 重新执行召回。任务内 pin 在下一次模型请求中更新工具列表，不重写先前的基础 Prompt。重新派发和后续请求按当前成员、绑定版本及原子依赖组复核 pin。诊断通过 `ctx.extra["prompt_diagnostic"]` 标明只读请求，宿主可省略无法安全复现的动态能力。
 没有新 Organizer 注册、公开 Plan/prepare/apply、ContextVar 或 CompactSnapshot。
 默认实现复用有界的不可变正文缓存，始终重新检查活动成员，按租户/会话隔离缓存键。
 普通工具通过调用/结果关联识别完成状态；被排除出对话协议的派发/silent 调用通过非渲染

@@ -16,7 +16,8 @@ from ctx_weft.protocols.runtime import PromptDiagnostic
 async def inspect_prompt(
     event_store: EventStore, session_id: str, event_id: str, *,
     memory: MemoryProvider, template_lookup: TemplateLookup,
-    capability_provider_index: dict[str, CapabilityProvider], trim: bool = True,
+    capability_provider_index: dict[str, CapabilityProvider] | None = None, trim: bool = True,
+    resolve_providers=None,
 ) -> tuple[PromptDiagnostic, int]:
     """Return diagnostic data and its committed cut using only read dependencies.
 
@@ -52,6 +53,10 @@ async def inspect_prompt(
                           task_id=event.task_id or inputs.scope.get("task_id"),
                           agent_id=event.agent_id or inputs.scope.get("agent_id"),
                           agent_template_id=inputs.template_id, skill_name=inputs.skill_name)
+    if resolve_providers is not None:
+        ctx.extra["prompt_diagnostic"] = True
+        resolved = await resolve_providers(ctx)
+        capability_provider_index = resolved.by_name
     template = (await template_lookup.get_template(inputs.template_id, None, ctx)
                 if inputs.template_id else None)
     assembler = ContextAssembler([], AssemblerDeps(

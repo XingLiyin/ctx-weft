@@ -6,12 +6,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
+from weakref import ref
 
 from ctx_weft.protocols import (
     Authorizer,
     RerunAuthorizer,
     CapabilityProvider,
+    ProviderContext,
+    ProviderResolver,
+    ProviderSet,
+    ToolRegistration,
+    ToolCapabilityProvider,
+    SessionScopedCapabilityProvider,
+    SkillCapabilityProvider,
+    AgentCapabilityProvider,
     KnowledgeProvider,
     LLMClientResolver,
     MemoryProvider,
@@ -20,6 +32,29 @@ from ctx_weft.protocols import (
 if TYPE_CHECKING:
     from ctx_weft.protocols import MemoryBlobStore
     from ctx_weft.protocols.events import EventBlobStore
+
+
+@dataclass(frozen=True)
+class ResolvedProviders:
+    providers: tuple[CapabilityProvider, ...]
+    by_name: Mapping[str, CapabilityProvider]
+    authorizers: Mapping[str, Authorizer]
+    rerun_authorizers: Mapping[str, RerunAuthorizer]
+    tool_owners: Mapping[str, str]
+
+    @staticmethod
+    def for_context(ctx: ProviderContext | None) -> ResolvedProviders | None:
+        """Recover the existing execution binding without resolving again."""
+        binding = getattr(ctx, "_resolved_ref", None)
+        return binding() if binding is not None else None
+
+
+def _check_name(provider, names):
+    name = getattr(provider, "name", None)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Missing capability provider name")
+    if name in names:
+        raise ValueError(f"Duplicate capability provider {name!r}")
 
 
 class ProviderRegistry:
@@ -33,6 +68,7 @@ class ProviderRegistry:
     """
 
     def __init__(self) -> None:
+        self._resolver: ProviderResolver | None = None
         self._memory: MemoryProvider | None = None
         self._knowledge: list[tuple[int, KnowledgeProvider]] = []  # (priority, provider)
         self._capabilities: list[CapabilityProvider] = []
@@ -81,8 +117,7 @@ class ProviderRegistry:
         rerun_authorizer: "RerunAuthorizer | None" = None,
         tool_rerun_authorizers: "dict[str, RerunAuthorizer] | None" = None,
     ) -> None:
-        if any(p.name == provider.name for p in self._capabilities):
-            raise ValueError(f"Duplicate capability provider {provider.name!r}")
+        _check_name(provider, (p.name for p in self._capabilities))
         self._registered_auth_keys[provider.name] = (
             set(tool_authorizers or {}), set(tool_rerun_authorizers or {}))
         self._capabilities.append(provider)
@@ -98,6 +133,64 @@ class ProviderRegistry:
         if tool_rerun_authorizers:
             self._capability_rerun_authorizers.update(tool_rerun_authorizers)
         # recovery_policy 的取值校验在 resolver 的异步面做（那里能 await provider.list）。
+
+    def register_resolver(self, resolver: ProviderResolver) -> None:
+        """Configure a single host callback. It never mutates static registrations."""
+        if self._resolver is not None:
+            raise ValueError("Provider resolver already registered")
+        if not callable(getattr(resolver, "resolve", None)):
+            raise TypeError("Expected a provider resolver")
+        self._resolver = resolver
+
+    def _snapshot(self):
+        members = {}
+        for provider in self._capabilities:
+            _check_name(provider, members)
+            members[provider.name] = provider
+        return members, self.get_capability_authorizers(), self.get_capability_rerun_authorizers()
+
+    async def resolve(self, ctx: ProviderContext) -> ResolvedProviders:
+        """Build one isolated registration set. Only the runtime calls this entry."""
+        ctx._resolved_ref = None
+        snapshot = self._snapshot()
+        resolver = self._resolver
+        extra = (await resolver.resolve(replace(ctx, extra=dict(ctx.extra)))
+                 if resolver is not None else ProviderSet())
+        if not isinstance(extra, ProviderSet) or not isinstance(extra.tools, tuple):
+            raise TypeError("Resolver must return ProviderSet with a tuple of registrations")
+        members, auth, rerun = snapshot
+        owners = {}
+        for item in extra.tools:
+            if not isinstance(item, ToolRegistration):
+                raise TypeError("Expected ToolRegistration")
+            p = item.provider
+            if (not isinstance(p, ToolCapabilityProvider) or
+                    isinstance(p, (SessionScopedCapabilityProvider, SkillCapabilityProvider, AgentCapabilityProvider))):
+                raise TypeError("Dynamic providers must be ordinary tool providers")
+            _check_name(p, members)
+            if p.name in owners:
+                raise ValueError(f"Conflicting tool and provider keys: {p.name!r}")
+            members[p.name] = p
+            for target, policy, tools in (
+                (auth, item.authorizer, item.tool_authorizers),
+                (rerun, item.rerun_authorizer, item.tool_rerun_authorizers),
+            ):
+                if policy is not None:
+                    if p.name in target:
+                        raise ValueError(f"Conflicting provider policy for {p.name!r}")
+                    target[p.name] = policy
+                for key, value in tools.items():
+                    if (not isinstance(key, str) or not key.strip() or key in members or key in target
+                            or owners.setdefault(key, p.name) != p.name or value is None):
+                        raise ValueError(f"Conflicting tool policy for {key!r}")
+                    target[key] = value
+        result = ResolvedProviders(
+            providers=tuple(members.values()), by_name=MappingProxyType(members),
+            authorizers=MappingProxyType(auth), rerun_authorizers=MappingProxyType(rerun),
+            tool_owners=MappingProxyType(owners),
+        )
+        ctx._resolved_ref = ref(result)
+        return result
 
     def deregister_capability(self, provider_name: str) -> bool:
         before = len(self._capabilities)

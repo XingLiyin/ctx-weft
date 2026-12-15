@@ -80,7 +80,7 @@ from ctx_weft.core.orchestrator.task.manager import TaskManager
 from ctx_weft.core.orchestrator.task.disposition import RunOutcome, RunOutcomeKind
 from ctx_weft.core.orchestrator.task.runner import AgentBinding, effective_agent_id
 from ctx_weft.core.models.status import TERMINAL_TASK_STATUSES
-from ctx_weft.core.registry import ProviderRegistry
+from ctx_weft.core.registry import ProviderRegistry, ResolvedProviders
 from ctx_weft.core.models.agent import Agent
 from ctx_weft.core.models.session import Session
 from ctx_weft.core.models.task import PORT_NONE, NormalTaskSettings, Task, default_port_for
@@ -3350,12 +3350,13 @@ class CtxWeftRuntime:
             memory = self.providers.get_memory()
             scope = MemoryAddress(session_id=session.id, task_id=task.id, agent_id=agent.id)
             provider_ctx = self._build_provider_ctx(session, task, agent)
+            resolved = await self.providers.resolve(provider_ctx)
             assembler = self._build_assembler(
-                memory, provider_ctx, task_manager=task_manager)
-            gateway = self._build_gateway(memory, provider_ctx)
+                memory, provider_ctx, task_manager=task_manager, resolved=resolved)
+            gateway = self._build_gateway(memory, provider_ctx, resolved=resolved)
             llm = rm.client
             loop_ctx = self._build_loop_ctx(
-                assembler, llm, memory, provider_ctx, gateway, None, task_manager,
+                assembler, llm, memory, provider_ctx, gateway, None, task_manager, resolved=resolved,
             )
             state = LoopState(
                 run_id=generate_id("run"), session=session, task=task, agent=agent,
@@ -3761,11 +3762,12 @@ class CtxWeftRuntime:
 
             memory = self.providers.get_memory()
             provider_ctx = self._build_provider_ctx(session, task, agent)
-            assembler = self._build_assembler(memory, provider_ctx)
-            gateway = self._build_gateway(memory, provider_ctx)
+            resolved = await self.providers.resolve(provider_ctx)
+            assembler = self._build_assembler(memory, provider_ctx, resolved=resolved)
+            gateway = self._build_gateway(memory, provider_ctx, resolved=resolved)
             llm = rm.client
             loop_ctx = self._build_loop_ctx(
-                assembler, llm, memory, provider_ctx, gateway, token, None,
+                assembler, llm, memory, provider_ctx, gateway, token, None, resolved=resolved,
             )
 
             scope = MemoryAddress(session_id=session.id, task_id=task.id, agent_id=agent.id)
@@ -3862,7 +3864,7 @@ class CtxWeftRuntime:
             self.event_store, session_id, event_id,
             memory=self.providers.get_memory(),
             template_lookup=TemplateLookup(self.providers),
-            capability_provider_index={p.name: p for p in self.providers.get_capability_providers()},
+            resolve_providers=self.providers.resolve,
             trim=trim,
         )
         return self._query_result(diagnostic, "events", self._session_is_loaded(session_id), position)
@@ -5657,6 +5659,7 @@ class CtxWeftRuntime:
         memory: MemoryProvider,
         provider_ctx: ProviderContext,
         task_manager: "TaskManager | None" = None,
+        *, resolved: ResolvedProviders | None = None,
     ) -> ContextAssembler:
         deps = AssemblerDeps(
             memory=memory,
@@ -5665,7 +5668,7 @@ class CtxWeftRuntime:
             provider_ctx=provider_ctx,
             capability_cache=self._capability_cache.for_context(provider_ctx),
             task_manager=task_manager,
-            capability_provider_index={
+            capability_provider_index=resolved.by_name if resolved is not None else {
                 p.name: p for p in self.providers.get_capability_providers()
             },
         )
@@ -5683,7 +5686,8 @@ class CtxWeftRuntime:
             deps=deps,
         )
 
-    def _build_gateway(self, memory: MemoryProvider, provider_ctx: ProviderContext) -> CapabilityGateway:
+    def _build_gateway(self, memory: MemoryProvider, provider_ctx: ProviderContext, *,
+                       resolved: ResolvedProviders | None = None) -> CapabilityGateway:
         """本方法只在**派发时**被调（`_execute_task` / 恢复路径），不在 `__init__`——
         故此处现取 blob store 是安全的：宿主 `register_memory_blob_store()` 无论排在
         构造之前还是之后，跑到这里时都已经接上（同 `media/capability.py` 记的那个
@@ -5692,11 +5696,12 @@ class CtxWeftRuntime:
         """
         return CapabilityGateway(
             capability_cache=self._capability_cache.for_context(provider_ctx),
-            capability_providers=self.providers.get_capability_providers(),
+            capability_providers=resolved.providers if resolved is not None else self.providers.get_capability_providers(),
             memory=memory,
             event_bus=self._event_bus,
-            provider_authorizers=self.providers.get_capability_authorizers(),
-            rerun_authorizers=self.providers.get_capability_rerun_authorizers(),
+            resolved=resolved,
+            provider_authorizers=resolved.authorizers if resolved else self.providers.get_capability_authorizers(),
+            rerun_authorizers=resolved.rerun_authorizers if resolved else self.providers.get_capability_rerun_authorizers(),
             spill_sink=self._spill_sink,
             spill_threshold=self._config.spill_threshold,
             spill_preview_chars=self._config.spill_preview_chars,
@@ -5750,6 +5755,7 @@ class CtxWeftRuntime:
         cancel_token: CancelToken | None,
         task_manager: "TaskManager | None",
         pause_token: "PauseToken | None" = None,
+        *, resolved: ResolvedProviders | None = None,
     ) -> LoopContext:
         return LoopContext(
             steps=self._build_step_driver("prepare", executions=self._step_executions.setdefault(
@@ -5760,7 +5766,7 @@ class CtxWeftRuntime:
             event_bus=self._event_bus,
             provider_ctx=provider_ctx,
             capability_cache=self._capability_cache.for_context(provider_ctx),
-            capability_providers=self.providers.get_capability_providers(),
+            capability_providers=resolved.providers if resolved is not None else self.providers.get_capability_providers(),
             capability_gateway=gateway,
             cancel_token=cancel_token,
             task_manager=task_manager,
@@ -6056,9 +6062,10 @@ class CtxWeftRuntime:
         scope_agent_id: str | None = None,
     ) -> tuple[LoopState, TurnHandle]:
         provider_ctx = self._build_provider_ctx(session, task, agent)
+        resolved = await self.providers.resolve(provider_ctx)
         assembler = self._build_assembler(
-            memory, provider_ctx, task_manager=task_manager)
-        gateway = self._build_gateway(memory, provider_ctx)
+            memory, provider_ctx, task_manager=task_manager, resolved=resolved)
+        gateway = self._build_gateway(memory, provider_ctx, resolved=resolved)
         # 这次 run 实际用的 client——调用方（AgentBinding.model / run_single_task 的
         # resolved_model）已经解好，这里不再自己解析。三样东西各归各位：选择住
         # agent record，身份/窗口住这份 ResolvedModel，都不回填进 session
@@ -6072,7 +6079,7 @@ class CtxWeftRuntime:
             gateway,
             cancel_token,
             task_manager,
-            pause_token=pause_token,
+            pause_token=pause_token, resolved=resolved,
         )
 
         scope = MemoryAddress(session_id=session.id, task_id=task.id, agent_id=scope_agent_id or agent.id)

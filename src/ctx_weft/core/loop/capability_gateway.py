@@ -17,7 +17,6 @@ from ctx_weft.core.loop.commit import rearm_after_hot_reply
 
 import asyncio
 import contextlib
-import dataclasses
 import hashlib
 import json
 import logging
@@ -394,12 +393,14 @@ class CapabilityGateway:
         unstarted_tools: dict | None = None,
         interrupted_tools: set | None = None,
         spill_sink: SpillSink | None = None,
+        resolved=None,
     ) -> None:
         self._cache = capability_cache
         self._pending_results = pending_results if pending_results is not None else {}
         self._wait_storage = wait_storage
         self._unstarted_tools = unstarted_tools if unstarted_tools is not None else {}
         self._interrupted_tools = interrupted_tools if interrupted_tools is not None else set()
+        self._resolved = resolved  # Keeps the execution binding alive, including detached Observe.
         self._providers = capability_providers
         self._provider_index: dict[str, ToolCapabilityProvider] = {
             p.name: p for p in capability_providers
@@ -467,8 +468,14 @@ class CapabilityGateway:
 
         # 1. Lookup capability（只处理 kind="tool"）。控制工具的全局可达性由 CapabilityCache 的
         # session 全局区保证（get_by_qualified_name 回退），gateway 无需特殊逻辑。
+        if self._resolved is not None:
+            await self._cache.revalidate_pins(
+                state.agent.id, state.task.id, ctx.provider_ctx, owners=self._resolved.by_name)
         cap = self._cache.get_by_qualified_name(state.agent.id, tool_name, state.task.id)
-        if cap is None or cap.kind != "tool":
+        if (cap is None or cap.kind != "tool" or
+                (self._resolved is not None and
+                 (self._resolved.tool_owners.get(cap.id, cap.provider) != cap.provider
+                  or cap.id in self._resolved.by_name))):
             return await self._error_and_record(
                 state, ctx, tool_name, invocation_id,
                 runtime_prompt('unknown_tool', tool=tool_name),
@@ -729,8 +736,7 @@ class CapabilityGateway:
 
         # 6. 执行（流式）——执行通道：effective_args（未脱敏）。透传 invocation_id（provider 据此
         # 登记在途句柄，供 cancel 对应）与 tool_call_id（控制工具据此把 origin_tool_call_id 写到 child）。
-        provider_ctx = dataclasses.replace(
-            ctx.provider_ctx,
+        provider_ctx = ctx.provider_ctx.derive(
             invocation_id=invocation_id,
             extra={**ctx.provider_ctx.extra, "tool_call_id": tool_call_id},
             binding_revision=cap.binding_revision,
@@ -1060,8 +1066,7 @@ class CapabilityGateway:
                     )
                 elif ev.kind == "pin":
                     # 「把这批能力加进当前 task 的可用面」。**与 needs_human 相反，不 break**：
-                    # pin 不是流的终点，工具随后照常 yield 自己的 result。落进 cache 即当轮
-                    # 生效——AssembledPrompt.tools 每次读都问 cache，不是装配期的快照。
+                    # 后续请求从 cache 重选工具，保留已经编译的基础 Prompt。
                     caps = ev.payload.get("capabilities") or []
                     if provider_ctx is not None:
                         caps = await self._validate_pins(caps, provider_ctx)
@@ -1151,7 +1156,7 @@ class CapabilityGateway:
     async def _validate_pins(self, caps, ctx):
         # A discovery tool can propose other providers' capabilities. Only the
         # target's authorized listing supplies the executable definitions.
-        owners = {p.name: p for p in self._providers}
+        owners = self._resolved.by_name if self._resolved else {p.name: p for p in self._providers}
         snapshots = {}
         result = []
         for proposed in caps:

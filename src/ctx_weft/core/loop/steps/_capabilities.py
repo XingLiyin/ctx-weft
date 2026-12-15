@@ -13,6 +13,7 @@ from ctx_weft.core.capabilities.resolver import CapabilityResolver
 from ctx_weft.core.capabilities.control_tools import ControlCapabilityProvider
 from ctx_weft.core.capabilities.skill_executor import SkillExecutorCapabilityProvider
 from ctx_weft.core.models.task import NormalTaskSettings
+from ctx_weft.core.registry import ResolvedProviders
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +43,12 @@ async def resolve_capabilities(state, ctx) -> list:
             if not cap.matches_policy(forbidden_ids):
                 builtin_caps.append(cap)
 
+    # Recall providers share one scratch space per pass, never across Prepare or Reconcile.
+    call_ctx = ctx.provider_ctx
+    if hasattr(call_ctx, "derive"):
+        call_ctx = call_ctx.derive(extra=dict(call_ctx.extra))
     resolved = await CapabilityResolver().resolve(
-        template=template, task=state.task, providers=other_providers, ctx=ctx.provider_ctx,
+        template=template, task=state.task, providers=other_providers, ctx=call_ctx,
         # 内建那批（控制工具 / skill executor）已在上面绑好，但它们被从 `other_providers`
         # 里摘出去了——不告诉 resolver 的话，模板里声明它们为 required 的每一条都会报一条
         # "not found"，而那些工具其实就在工具面里。
@@ -72,6 +77,11 @@ async def resolve_and_bind(state, ctx) -> list:
         } if template is not None else set()
         control = [c for c in bound if c.provider == _CONTROL]
         other = [c for c in bound if c.provider != _CONTROL]
+        resolved = ResolvedProviders.for_context(ctx.provider_ctx)
+        if resolved is not None:
+            await ctx.capability_cache.revalidate_pins(
+                state.agent.id, state.task.id, ctx.provider_ctx, owners=resolved.by_name,
+                forbidden=forbidden_ids, selected=bound)
         ctx.capability_cache.register_global(control)
         ctx.capability_cache.put(state.agent.id, other, forbidden_ids=forbidden_ids)
     return bound

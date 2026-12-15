@@ -52,6 +52,7 @@ from ctx_weft.core.loop.driver import make_event
 from ctx_weft.core.loop.llm_stream import DelegatingLLMStream, stream_until_cancel
 from ctx_weft.core.models.discriminators import InterruptReason
 from ctx_weft.core.orchestrator.model import ResolvedModel
+from ctx_weft.core.registry import ResolvedProviders
 from ctx_weft.core.utils.content import redact_content_for_event
 from ctx_weft.protocols.content import rehydrate_content
 from ctx_weft.core.utils.estimate import (
@@ -597,6 +598,11 @@ async def build_llm_request(ctx, state, inputs: PromptContext, *,
     """
     from ctx_weft.protocols import LLMRequest
 
+    if getattr(ctx, "capability_cache", None) is not None and inputs.purpose in {"act", "observe"}:
+        resolved = ResolvedProviders.for_context(getattr(ctx, "provider_ctx", None))
+        if resolved is not None:
+            await ctx.capability_cache.revalidate_pins(
+                state.agent.id, state.task.id, ctx.provider_ctx, owners=resolved.by_name)
     tool_refs = select_request_tool_refs(inputs, ctx, state)
     prompt = await ctx.assembler.compile(
         inputs, template=state.extra.get("template"),
