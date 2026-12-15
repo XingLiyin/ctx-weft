@@ -142,12 +142,14 @@ async def test_roundtrip_after_fold_and_source_state_changes(memory, purpose, lo
     assert "workspace revision" not in prompt.system
     assert messages.count("workspace revision one") == 1
     similar = "kb_get tasks/session/previous\n\n" if purpose == "act" else ""
-    assert any(m.role == "user" and f"workspace revision one\n\n{similar}## Current Task\n" in m.content
-               and f"old description\n\n## Current Message\n{BODY}" in m.content
+    assert any(m.role == "user" and "workspace revision one\n\n## Current Task\n" in m.content
+               and f"old description\n\n{similar}## Current Message\n{BODY}" in m.content
                for m in prompt.messages)
+    if purpose in ("act", "observe", "recognize_intent"):
+        assert messages.index("## Capabilities") < messages.index("## Project Background")
     if purpose == "act":
         assert (messages.index("## Capabilities") < messages.index("## Project Background")
-                < messages.index("kb_get tasks/session/previous") < messages.index("## Current Task")
+                < messages.index("## Current Task") < messages.index("kb_get tasks/session/previous")
                 < messages.index("## Current Message")
                 < messages.index(BODY))
     request.task.title = "new title"
@@ -167,20 +169,22 @@ async def test_roundtrip_after_fold_and_source_state_changes(memory, purpose, lo
     assert restored.tools == prompt.tools
 
 
-async def test_act_keeps_task_and_capabilities_at_opening_and_recall_with_latest_request(memory):
+async def test_act_keeps_background_with_task_and_similar_tasks_with_latest_request(memory):
     _, request, blocks = await assembled(memory)
     opening = blocks[0].value
     for sequence, (role, body) in enumerate([("assistant", "initial reply"), ("user", "follow-up request")], start=2):
         record = replace(opening, id=f"turn-{sequence}", type=None, role=role, content=body)
         blocks.append(ContextBlock(record.id, "agent_recall", "history", record, {"sequence": sequence}))
     first, reply, latest = compile_prompt(blocks, request).messages
-    assert (first.content.index("## Capabilities") < first.content.index("## Current Task")
+    assert (first.content.index("## Capabilities") < first.content.index("## Project Background")
+            < first.content.index("## Current Task")
             < first.content.index("## Opening Message") < first.content.index(BODY))
     assert reply.role == "assistant" and reply.content == "initial reply"
-    assert "workspace revision" not in first.content
+    assert "workspace revision one\n\n## Current Task\n" in first.content
     assert "old description\n\n## Opening Message\n" in first.content
     assert "## Current Task" not in latest.content and "old description" not in latest.content
-    assert "workspace revision one\n\nkb_get tasks/session/previous\n\n## Current Message\nfollow-up request" in latest.content
+    assert "workspace revision" not in latest.content and "## Project Background" not in latest.content
+    assert "kb_get tasks/session/previous\n\n## Current Message\nfollow-up request" in latest.content
     assert "## Current Message" not in first.content and "kb_get tasks/session/previous" not in first.content
     assert "## Capabilities" not in latest.content
 
@@ -192,11 +196,11 @@ async def test_fresh_task_resources_stay_with_its_request_after_previous_task_hi
     request.task.user_prompt_in_memory = False
     previous, current = compile_prompt(blocks, request).messages
     assert "workspace revision" not in previous.content
-    assert "workspace revision one\n\nkb_get tasks/session/previous\n\n## Current Task\n" in current.content
-    assert "old description\n\n## Current Message\na new request" in current.content
+    assert "workspace revision one\n\n## Current Task\n" in current.content
+    assert "old description\n\nkb_get tasks/session/previous\n\n## Current Message\na new request" in current.content
     assert "kb_get tasks/session/previous" not in previous.content and "## Capabilities" not in previous.content
     assert (current.content.index("## Capabilities") < current.content.index("## Project Background")
-            < current.content.index("kb_get tasks/session/previous") < current.content.index("## Current Task")
+            < current.content.index("## Current Task") < current.content.index("kb_get tasks/session/previous")
             < current.content.index("## Current Message\na new request"))
 
 

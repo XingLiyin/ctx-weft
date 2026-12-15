@@ -64,8 +64,9 @@ def test_fresh_actor_reads_resources_before_the_current_message(locale):
     }], references=[{
         "kind": "background", "id": "state", "position": 0, "metadata": {}, "content": "workspace state",
     }])
-    assert (text.index("## Capabilities") < text.index("workspace state")
-            < text.index(similar) < text.index("## Current Task")
+    assert "## Project Background\n\nworkspace state\n\n## Current Task\n" in text
+    assert (text.index("## Capabilities") < text.index("## Project Background")
+            < text.index("## Current Task") < text.index(similar)
             < text.index("## Current Message") < text.index("do the work"))
     budget = builder.build(100_000).token_count - 100
     trimmed, = builder.build(budget).messages

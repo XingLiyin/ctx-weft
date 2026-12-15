@@ -40,9 +40,13 @@ semantic facts; this file owns placement, order, priorities and required content
 
 {% set directive_ref = state.anchor_ref or state.last_user_ref if purpose == "act" else state.first_user_ref %}
 {% set source_ref = state.anchor_ref or state.last_user_ref %}
-{% set resource_ref = state.fresh_ref if purpose == "act" and state.fresh_ref and ctx.user_prompt else source_ref %}
 {% set current_ref = (state.latest_ref if user_prompt_in_memory else state.fresh_ref) or state.resume_ref %}
-{% set cap_ref = resource_ref if ctx.capability_sections else none %}
+{# Workspace background belongs to the task opening, even after a follow-up. #}
+{% set task_ref = state.anchor_ref if user_prompt_in_memory else state.fresh_ref %}
+{% set background_ref = (task_ref or current_ref) if background else none %}
+{% set cap_before = purpose == "act" or background_ref is not none %}
+{% set resource_ref = state.fresh_ref if purpose == "act" and state.fresh_ref and ctx.user_prompt else source_ref %}
+{% set cap_ref = (background_ref or resource_ref) if ctx.capability_sections else none %}
 {% set similar_tasks = source_blocks | selectattr("kind", "equalto", "reference")
     | selectattr("metadata.source", "defined") | selectattr("metadata.source", "equalto", "similar_tasks") | list %}
 
@@ -59,24 +63,28 @@ semantic facts; this file owns placement, order, priorities and required content
         item.ref, shared.before(item, directive_slots, ctx), priority=directive_priority
     ) %}
   {% endif %}
-  {# Task context stays with the opening request when a follow-up becomes current. #}
+  {% if cap_before and item.ref == cap_ref %}
+    {% do prompt.before(item.ref, shared.capabilities(ctx.capability_sections) ~ "\n\n",
+        priority=capabilities_priority) %}
+  {% endif %}
   {% set fresh_input = item.ref == state.fresh_ref and ctx.user_prompt %}
-  {% if fresh_input or (user_prompt_in_memory and item.ref == state.anchor_ref) %}
-    {% do base_slots.append("context") %}
+  {% if item.ref == background_ref %}
+    {% do prompt.before(item.ref, background ~ "\n\n", priority=1, group="background") %}
+  {% endif %}
+  {% if item.ref == task_ref and (fresh_input or user_prompt_in_memory) %}
+    {% if background %}
+      {% do prompt.before(item.ref, shared.before(item, ["context"], ctx),
+          priority=base_priority, required=item.current_prompt) %}
+    {% else %}
+      {% do base_slots.append("context") %}
+    {% endif %}
   {% endif %}
   {% if fresh_input or (user_prompt_in_memory and item.ref == state.latest_ref) %}
     {% do base_slots.append("input") %}
   {% elif user_prompt_in_memory and item.ref == state.anchor_ref %}
     {% do base_slots.append("opening") %}
   {% endif %}
-  {% if purpose == "act" and item.ref == cap_ref %}
-    {% do prompt.before(item.ref, shared.capabilities(ctx.capability_sections) ~ "\n\n",
-        priority=capabilities_priority) %}
-  {% endif %}
-  {# Keep workspace state and similar tasks separately trimmable above the latest input. #}
-  {% if background and item.ref == current_ref %}
-    {% do prompt.before(item.ref, background ~ "\n\n", priority=1, group="background") %}
-  {% endif %}
+  {# Similar tasks stay with the latest input and retain their own trimming group. #}
   {% if purpose == "act" and item.ref == current_ref %}
     {% for source in similar_tasks %}
       {% do prompt.before(item.ref, source.content ~ "\n\n", priority=7,
@@ -97,7 +105,7 @@ semantic facts; this file owns placement, order, priorities and required content
         item.ref, shared.after(item, directive_slots, ctx), priority=directive_priority
     ) %}
   {% endif %}
-  {% if purpose != "act" and item.ref == cap_ref %}
+  {% if not cap_before and item.ref == cap_ref %}
     {% set resource_slots = ["resources"] %}
     {% do prompt.after(
         item.ref, shared.after(item, resource_slots, ctx), priority=capabilities_priority
@@ -141,7 +149,7 @@ semantic facts; this file owns placement, order, priorities and required content
   {% endif %}
 {% endif %}
 
-{% if background and not current_ref %}
+{% if background and not background_ref %}
   {% set state.last_ref = prompt.user(background, priority=1, merge=false, group="background") %}
 {% endif %}
 {% if purpose == "act" and not current_ref %}
