@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, runtime_checkable
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.utils.estimate import effective_limit, estimate_tokens
 from ctx_weft.protocols import (
     AgentTemplate,
@@ -21,6 +22,7 @@ from ctx_weft.protocols import (
     ProviderContext,
     Purpose,
 )
+from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.protocols.knowledge import KnowledgeProvider
 
 if TYPE_CHECKING:
@@ -343,8 +345,9 @@ class ContextAssembler:
                 records[item["memory_id"]] = record_from_json(item["record"])
         missing = [record_id for record_id in inputs.memory_ids() if record_id not in records]
         if missing:
-            records.update((record.id, record) for record in await self.deps.memory.read_records(
-                missing, self.deps.provider_ctx))
+            with provider_call(self.deps.provider_ctx, self.deps.memory):
+                records.update((record.id, record) for record in await self.deps.memory.read_records(
+                    missing, self.deps.provider_ctx))
         missing = set(inputs.memory_ids()) - records.keys()
         if missing:
             raise ValueError(f"prompt memory records missing: {sorted(missing)}")
@@ -409,7 +412,8 @@ class ContextAssembler:
                 continue
             provider = self.deps.capability_provider_index[ref["provider"]]
             try:
-                definition = await provider.load_definition(cap.name, self.deps.provider_ctx)
+                with provider_call(self.deps.provider_ctx, provider):
+                    definition = await provider.load_definition(cap.name, self.deps.provider_ctx)
                 if definition is not None:
                     value = json_value(definition)
                     execution_instructions = getattr(provider, "execution_instructions", "").strip()
@@ -419,6 +423,8 @@ class ContextAssembler:
                         ).lstrip("\n")
                     return value
                 error = "Skill definition was not returned by provider.load_definition()"
+            except PersistenceUnavailableError:
+                raise
             except Exception as exc:
                 error = f"provider.load_definition() failed: {exc}"
             logger.warning("capability unavailable: provider=%s capability_id=%s: %s",

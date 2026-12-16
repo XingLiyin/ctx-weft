@@ -15,7 +15,9 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.protocols.capability import Capability
+from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.protocols.context import ProviderContext
 
 logger = logging.getLogger(__name__)
@@ -261,7 +263,13 @@ class CapabilityCache:
             if old.provider not in listings:
                 owner = owners.get(old.provider)
                 try:
-                    listings[old.provider] = await owner.list(ctx) if owner else ()
+                    if owner is None:
+                        listings[old.provider] = ()
+                    else:
+                        with provider_call(ctx, owner):
+                            listings[old.provider] = await owner.list(ctx)
+                except PersistenceUnavailableError:
+                    raise
                 except Exception:
                     logger.warning("Cannot revalidate pins from %s", old.provider, exc_info=True)
                     listings[old.provider] = ()

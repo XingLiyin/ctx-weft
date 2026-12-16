@@ -13,6 +13,7 @@ ActStep 只调 gateway.invoke()，拿回 InvocationResult，不感知内部细�
 
 from __future__ import annotations
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.loop.commit import rearm_after_hot_reply
 
 import asyncio
@@ -535,7 +536,8 @@ class CapabilityGateway:
                 ctx.hitl is not None and ctx.hitl.registry.result_is_human_reply(
                     ctx.provider_ctx.session_id, tool_call_id)):
             record_id = tool_result_record_id(tool_call_id)
-            records = await self._memory.read_records([record_id], ctx.provider_ctx) if record_id else []
+            with provider_call(ctx.provider_ctx, self._memory):
+                records = await self._memory.read_records([record_id], ctx.provider_ctx) if record_id else []
             if records:
                 record = records[0]
                 return InvocationResult(invocation_id=invocation_id, tool_name=tool_name,
@@ -567,7 +569,11 @@ class CapabilityGateway:
 
         if cap.requires_retrieval:
             owner = self._provider_index.get(cap.provider)
-            if owner is None or not await owner.validate_binding(cap, ctx.provider_ctx):
+            valid = False
+            if owner is not None:
+                with provider_call(ctx.provider_ctx, owner):
+                    valid = await owner.validate_binding(cap, ctx.provider_ctx)
+            if not valid:
                 return await self._error_and_record(
                     state, ctx, tool_name, invocation_id, runtime_prompt('unknown_tool', tool=tool_name),
                     is_dispatch, is_silent, tool_call_id,
@@ -937,20 +943,21 @@ class CapabilityGateway:
             # 时间线上；改由 child finalize 的 _ensure_dispatch_frame 铸框，框与 result 同锚 task.started_at
             # → 二者严格相邻、且在 started_at 时间线上（并发多派发也各自成对、不再堆叠错序）。
             if tool_name in _PLAN_DISPATCH_TOOLS:
-                await self._memory.ingest(
-                    MemoryEvent(
-                        kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.AGENT,
-                        address=_tool_scope(state),
-                        content="",
-                        timestamp=now_utc(),
-                        role="assistant",
-                        metadata={"origin_task_id": state.task.id,
-                                  "parent_task_id": state.task.parent_task_id,
-                                  "tool_calls": [{"id": tool_call_id, "name": tool_name,
-                                                  "input": sanitized}]},
-                    ),
-                    ctx.provider_ctx,
-                )
+                with provider_call(ctx.provider_ctx, self._memory):
+                    await self._memory.ingest(
+                        MemoryEvent(
+                            kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.AGENT,
+                            address=_tool_scope(state),
+                            content="",
+                            timestamp=now_utc(),
+                            role="assistant",
+                            metadata={"origin_task_id": state.task.id,
+                                      "parent_task_id": state.task.parent_task_id,
+                                      "tool_calls": [{"id": tool_call_id, "name": tool_name,
+                                                      "input": sanitized}]},
+                        ),
+                        ctx.provider_ctx,
+                    )
                 # 配对的 ack tool result 不在这里写——见 `_record_result` 的 plan envelope
                 # 分支。此刻工具还没执行、子任务尚不存在，能写的只有一句不含任何 id 的
                 # 常量；而那条才是被持久化、被此后每一次对话重建重放的版本。
@@ -999,10 +1006,12 @@ class CapabilityGateway:
         """
         streamed = _ToolStream()
         try:
-            return await self._stream_events(events, state, invocation_id, out=streamed, provider_ctx=provider_ctx)
+            with provider_call(provider_ctx, provider):
+                return await self._stream_events(events, state, invocation_id, out=streamed, provider_ctx=provider_ctx)
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
-                await provider.cancel(invocation_id, provider_ctx)
+                with provider_call(provider_ctx, provider):
+                    await provider.cancel(invocation_id, provider_ctx)
             raise
         except PersistenceUnavailableError:
             raise  # Storage isolation is not an ordinary provider/tool error.
@@ -1122,20 +1131,21 @@ class CapabilityGateway:
             # 只活在当轮。窗口从「两次相邻 ingest」变成「一次工具调用」，而
             # delegate_plan 是纯进程内 staging（微秒级）；工具报错时落的是真错误，
             # 也好过一句假的「Plan created」。
-            memory_id = await self._memory.ingest(
-                MemoryEvent(
-                    id=tool_result_record_id(tool_call_id) or f"result_{invocation_id}",
-                    kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.AGENT,
-                    address=_tool_scope(state),
-                    content=content,
-                    timestamp=now_utc(),
-                    role="tool",
-                    metadata={"origin_task_id": state.task.id,
-                              "parent_task_id": state.task.parent_task_id,
-                              "tool_call_id": tool_call_id},
-                ),
-                ctx.provider_ctx,
-            )
+            with provider_call(ctx.provider_ctx, self._memory):
+                memory_id = await self._memory.ingest(
+                    MemoryEvent(
+                        id=tool_result_record_id(tool_call_id) or f"result_{invocation_id}",
+                        kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.AGENT,
+                        address=_tool_scope(state),
+                        content=content,
+                        timestamp=now_utc(),
+                        role="tool",
+                        metadata={"origin_task_id": state.task.id,
+                                  "parent_task_id": state.task.parent_task_id,
+                                  "tool_call_id": tool_call_id},
+                    ),
+                    ctx.provider_ctx,
+                )
         elif not is_dispatch and not is_silent:
             memory_id = await ingest_tool_result(
                 self._memory, ctx.provider_ctx, _tool_scope(state),
@@ -1165,7 +1175,8 @@ class CapabilityGateway:
             if provider is None:
                 raise ValueError("Pin provider unavailable")
             if name not in snapshots:
-                snapshots[name] = await provider.list(ctx)
+                with provider_call(ctx, provider):
+                    snapshots[name] = await provider.list(ctx)
             matches = [c for c in snapshots[name] if c.id == proposed.id and c.kind == proposed.kind]
             if (len(matches) != 1 or matches[0].binding_revision != proposed.binding_revision
                     or matches[0].qualified_name != proposed.qualified_name):

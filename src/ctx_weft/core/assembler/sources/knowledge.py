@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.protocols.content import content_to_text
 from ctx_weft.core.utils.ids import generate_id
 from ctx_weft.protocols import KnowledgeQuery
@@ -50,16 +51,17 @@ class KnowledgeRetrievalSource:
         query = KnowledgeQuery(text=query_text, intent=self._intent, top_k=self._top_k)
 
         for provider in deps.knowledge_providers:
-            async for doc in provider.retrieve(query, deps.provider_ctx):
-                yield ContextBlock(
-                    id=generate_id("blk"),
-                    source=f"knowledge:{provider.name}",
-                    kind="reference",
-                    metadata={
-                        "doc_id": doc.id,
-                        "score": doc.score,
-                        "source": doc.source,
-                        "citation": doc.citation,
-                    },
-                    value=doc,
-                )
+            with provider_call(deps.provider_ctx, provider):
+                async for doc in provider.retrieve(query, deps.provider_ctx):
+                    yield ContextBlock(
+                        id=generate_id("blk"),
+                        source=f"knowledge:{provider.name}",
+                        kind="reference",
+                        metadata={
+                            "doc_id": doc.id,
+                            "score": doc.score,
+                            "source": doc.source,
+                            "citation": doc.citation,
+                        },
+                        value=doc,
+                    )

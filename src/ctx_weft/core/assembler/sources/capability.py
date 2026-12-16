@@ -15,6 +15,7 @@ import logging
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.utils.ids import generate_id
 from ctx_weft.protocols.capability import (
     AgentCapability,
@@ -22,6 +23,7 @@ from ctx_weft.protocols.capability import (
     SkillCapability,
     ToolCapability,
 )
+from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.protocols.llm import LLMTool
 
 if TYPE_CHECKING:
@@ -46,7 +48,8 @@ async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
         try:
             if getattr(provider, "name", name) != name:
                 raise ValueError(f"Provider registration mismatch for {name!r}")
-            caps = await provider.list(deps.provider_ctx)
+            with provider_call(deps.provider_ctx, provider):
+                caps = await provider.list(deps.provider_ctx)
             wanted = {ref["id"] for ref in refs if ref["provider"] == name}
             found = {}
             for cap in caps:
@@ -56,6 +59,8 @@ async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
                     cap.validate_for(name)
                     found[cap.id] = cap
             return found, None
+        except PersistenceUnavailableError:
+            raise
         except Exception as exc:
             return {}, f"provider.list() failed: {exc}"
 
@@ -95,7 +100,8 @@ async def provider_descriptions(names, deps):
     for name in dict.fromkeys(names):
         provider = index.get(name)
         if provider is not None:
-            info = await provider.describe(deps.provider_ctx)
+            with provider_call(deps.provider_ctx, provider):
+                info = await provider.describe(deps.provider_ctx)
             descriptions[name] = info.description or ""
     return descriptions
 

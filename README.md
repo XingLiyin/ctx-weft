@@ -1050,6 +1050,46 @@ providers.set_capability_authorizer(
 
 ## 自定义 Provider
 
+### 发送业务事件
+
+在引擎调用的 Provider 方法中，直接等待 `ctx.emit_event(name, data, *, version=1)`。例如在
+`KnowledgeProvider.retrieve(query, ctx)` 拿到候选之后记录检索结果。
+
+```python
+await ctx.emit_event("example.search", {
+    "query": query.text,
+    "hits": [doc.id for doc in docs],
+})
+```
+
+业务名是非空字符串，建议使用自己的命名空间。版本是正整数。数据必须是可序列化的
+JSON 对象，所有字典键均为字符串，数值必须有限。发送时引擎复制数据。Provider 负责
+控制大小和脱敏，持久事件会进入宿主的订阅和历史读取通路。
+
+引擎统一发出 `EventType.PROVIDER_EVENT`，无需注册业务名。宿主可订阅该类型，
+也可以按会话、任务和业务名查询已提交记录。
+
+```python
+from ctx_weft.protocols import EventType
+
+async def receive(event):
+    print(event.payload["provider"], event.payload["name"])
+
+subscription = runtime.event_bus.subscribe(EventType.PROVIDER_EVENT, receive)
+rows = await runtime.event_store.read_range(
+    session_id, related_task_id=task_id,
+    include_types=(EventType.PROVIDER_EVENT,),
+    payload_equals=(("name",), "example.search"),
+)
+await subscription.unsubscribe()
+```
+
+发送接口在 Step 内由引擎调用 Knowledge、Capability（含工具调用、恢复及技能加载）、
+Memory 等 Provider 时生效。请在调用返回前等待发送结束。独立构造的上下文、历史
+Prompt 诊断、跨会话或跨任务派生的上下文、已退出的调用均不发送事件。发送立即进入
+现有 EventBus，处于回合暂存窗口时，普通订阅者只在确认后收到通知，弃轮不留记录。
+持久化失败遵循运行时原有提交策略。不要在 Provider 内重发或自行写入 EventStore。
+
 ### 自定义 MemoryProvider
 
 需实现全部抽象方法（`ingest` / `recall_recent` / `recall_topic` / `recall_semantic` /

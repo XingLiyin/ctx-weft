@@ -289,6 +289,22 @@ SM 的输入只有四类，全部来自 TaskManager，每一类都是一个独�
 
 > `step_name` 与新增的 `origin` 语义重复，但 reducer 在读它，**保留不动**。
 
+#### Provider 自定义事件
+
+`ProviderEvent` 是持久事件。外层 `schema_version` 标记引擎信封版本。
+
+| payload 字段 | 语义 |
+|---|---|
+| `provider` | 引擎当前调用的 Provider 名称 |
+| `name` | Provider 定义的业务名，无需向引擎注册 |
+| `version` | 业务数据版本，默认 1 |
+| `data` | 发送时复制的 JSON 对象 |
+
+事件使用所属 Step 的 `origin` 和 run 序号。前台的 `causation_id` 为当前
+`StepStarted.id`。后台 Step 没有 `StepStarted`，使用独立 run，`causation_id` 为空。
+提交位置、回合暂存、弃轮、失败确认与普通持久事件一致。业务字段不参与状态转换，
+重放不触发 Provider 调用。宿主用 `payload.name` 和 `payload.version` 分派业务处理。
+
 ### 2.3 Task · 12
 
 | 事件 | 存量名 | payload | 含义 · 状态效果 |

@@ -12,6 +12,7 @@ import logging
 from contextlib import aclosing
 from dataclasses import dataclass
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.assembler import CompactIntent, ContextRequest
 from ctx_weft.core.assembler.builder import compile_history, history_token_costs
 from ctx_weft.core.loop.driver import (
@@ -72,13 +73,15 @@ async def _read_memory(state, ctx, known=None):
     )
     ids = []
     for scope in (MemoryScope.TASK, MemoryScope.AGENT):
-        ids.extend(
-            await ctx.memory.load_view_ids(address, scope, ctx.provider_ctx, kinds=_TASK_KINDS)
-        )
+        with provider_call(ctx.provider_ctx, ctx.memory):
+            ids.extend(
+                await ctx.memory.load_view_ids(address, scope, ctx.provider_ctx, kinds=_TASK_KINDS)
+            )
     rows = {} if known is None else dict(known)
     missing = [rid for rid in ids if rid not in rows]
     if missing:
-        rows.update((r.id, r) for r in await ctx.memory.read_records(missing, ctx.provider_ctx))
+        with provider_call(ctx.provider_ctx, ctx.memory):
+            rows.update((r.id, r) for r in await ctx.memory.read_records(missing, ctx.provider_ctx))
     return {rid: rows[rid] for rid in ids}
 
 
@@ -86,12 +89,13 @@ async def _prepare_summary_records(ctx, records):
     """Explicit image transformation; recall itself remains read-only."""
     if not records:
         return records
-    result = await ctx.memory.organize(
-        ctx.provider_ctx,
-        operation="demote_images",
-        record_ids=[r.id for r in records],
-        keep_recent_images=0,
-    )
+    with provider_call(ctx.provider_ctx, ctx.memory):
+        result = await ctx.memory.organize(
+            ctx.provider_ctx,
+            operation="demote_images",
+            record_ids=[r.id for r in records],
+            keep_recent_images=0,
+        )
     if result.status == "deferred":
         raise MemoryOrganizeDeferred("summary material changed during image demotion")
     removed = set(result.superseded_ids)
@@ -142,13 +146,14 @@ async def _run_compact(state, ctx, *, token_estimate, target_tokens, force=False
     async def apply(operation, *, records=None, summary=None, **kwargs):
         nonlocal rows
         before = cost
-        result = await ctx.memory.organize(
-            ctx.provider_ctx,
-            operation=operation,
-            record_ids=None if records is None else [r.id for r in records],
-            summary=summary,
-            **kwargs,
-        )
+        with provider_call(ctx.provider_ctx, ctx.memory):
+            result = await ctx.memory.organize(
+                ctx.provider_ctx,
+                operation=operation,
+                record_ids=None if records is None else [r.id for r in records],
+                summary=summary,
+                **kwargs,
+            )
         removed = set(result.superseded_ids)
         rows = {rid: r for rid, r in rows.items() if rid not in removed}
         rows.update((r.id, r) for r in result.replacements)
@@ -198,9 +203,10 @@ async def _run_compact(state, ctx, *, token_estimate, target_tokens, force=False
         # fed back to the same level during this run.
         level_before = cost
         try:
-            records = await ctx.memory.recall_for_organize(
-                ctx.provider_ctx, operation="fold_history", keep_last=keep
-            )
+            with provider_call(ctx.provider_ctx, ctx.memory):
+                records = await ctx.memory.recall_for_organize(
+                    ctx.provider_ctx, operation="fold_history", keep_last=keep
+                )
             records = await _prepare_summary_records(ctx, records)
         except MemoryOrganizeDeferred:
             return finished(True)
@@ -228,11 +234,12 @@ async def _run_compact(state, ctx, *, token_estimate, target_tokens, force=False
 
     level_before = cost
     try:
-        records = await ctx.memory.recall_for_organize(
-            ctx.provider_ctx,
-            operation="fold_current",
-            keep_last=getattr(config, "collapse_keep_last", config.compact_keep_last),
-        )
+        with provider_call(ctx.provider_ctx, ctx.memory):
+            records = await ctx.memory.recall_for_organize(
+                ctx.provider_ctx,
+                operation="fold_current",
+                keep_last=getattr(config, "collapse_keep_last", config.compact_keep_last),
+            )
         records = await _prepare_summary_records(ctx, records)
     except MemoryOrganizeDeferred:
         return finished(True)

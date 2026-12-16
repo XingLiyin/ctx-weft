@@ -55,6 +55,7 @@ Step -> ContextAssembler -> PromptContext -> Jinja + PromptBuilder -> LLMRequest
 | `core/capabilities/cache.py` | 按会话共享的能力缓存和 pin 生命周期；不在每个 Step 内另建缓存 |
 | `core/hitl/` | Registry 决定缓存、Service 请求生命周期、ReplyIntake 答复归一；协程等待在 loop/hitl_waiter.py |
 | `core/control/` | 持久事件折叠、查询视图、初始化校准与 SnapshotWriter |
+| `core/events/provider_emitter.py` | Provider 调用来源、发送生命周期与 EventBus 投递 |
 | `core/events/commit_gate.py` | 原批次提交确认、未知提交重试与存储隔离 |
 | `protocols/` | host、core、Provider 共用协议和 DTO；外部调用者不导入 core 实现 |
 | `providers/` | 可替换默认实现；不得反向依赖 core 的调度/恢复域逻辑，有限纯工具例外由边界测试明确列出 |
@@ -382,6 +383,14 @@ Observe 等待任务处置从原请求位置开始，
 
 ## 11. 事件、提交与快照
 
+- `core/loop/driver.py` 为每个 Step 装配独立的 ProviderContext 和 ContextAssembler，
+  注入使用 `make_event` 的构造函数，负责 run 序号和 Step 关联。
+  `core/events/provider_emitter.py` 负责 `ProviderContext.emit_event` 的发送作用域和投递，
+  不依赖 Loop 或 Assembler。
+  调用点用 `provider_call` 包围实际执行（含异步迭代），同一轮能力召回保留共享上下文，
+  并发调用分别记录来源。引擎只定义 `ProviderEvent`，沿用现有 EventBus。
+  Provider 调用可能推进 run 序号，模型请求 ID 应在编译结束后生成。行为验证见
+  `tests/unit/test_provider_events.py`。
 - 当前事件与瞬态集合定义在 `protocols/events.py`。required 策略下先由 CommitGate 确认持久化，再 fanout；best_effort 是显式策略，不能因存储失败自动降级。
 - `append_batch` 同会话原子提交；batch_id 和事件封套在同进程重试中保持原样。三个分支确认事件使用普通 `evt_<ULID>`，由会话、事件阶段及 payload 中的 `observe_id` 或 `seed_id` 派生批次键。冷恢复从已有日志确认业务事实并采用原事件，同一业务键的内容冲突明确失败。存储隔离解除前不恢复业务副作用。
 - 存储按会话分配严格递增 position；事件 ID / timestamp / run sequence 都不能替代提交游标。恢复、投影及快照读取固定 committed head 切面。

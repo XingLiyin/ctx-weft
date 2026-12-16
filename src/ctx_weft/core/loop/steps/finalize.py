@@ -7,6 +7,7 @@ miniAgents 对齐版：
 
 from __future__ import annotations
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.loop.task_memory_fold import (
     task_record_group, task_record_kind, task_record_metadata,
 )
@@ -120,9 +121,10 @@ def _frame_tool_call_id(frame, task) -> str | None:
 async def _find_dispatch_frame(memory, parent_scope, task, provider_ctx):
     """Find an existing child start record, accepting legacy synthetic assistant frames."""
     from ctx_weft.protocols import MemoryAddress, MemoryKind, MemoryScope
-    existing = await load_records(memory,
-        MemoryAddress(session_id=parent_scope.session_id, agent_id=parent_scope.agent_id),
-        MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
+    with provider_call(provider_ctx, memory):
+        existing = await load_records(memory,
+            MemoryAddress(session_id=parent_scope.session_id, agent_id=parent_scope.agent_id),
+            MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
     frame = next(
         (r for r in existing if (task_record_kind(r) == "start" or r.role == "assistant") and _is_frame_of(r, task)),
         None,
@@ -148,17 +150,18 @@ async def _ensure_dispatch_frame(memory, parent_scope, task, provider_ctx):
     # 可能来自事件重放而为 naive（历史无 started_at 时回退 created_at 再回退 now）。
     ts = _as_utc(task.started_at or task.created_at or now_utc())
     tool_call_id = task.origin_tool_call_id or generate_id("tcall")
-    await memory.ingest(MemoryEvent(
-        kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.AGENT, address=parent_scope,
-        content=runtime_prompt("task_memory_record", record=dict(kind="start", task_id=task.id,
-            parent_task_id=task.parent_task_id or "", title=task.title, description=task.description or "", body="", outcome="")).strip(),
-        timestamp=ts, role="user",
-        # origin owns this dispatch; the child's parent is already represented
-        # by origin + child_task_id and by the rendered start label. It is not
-        # the owning task's parent relationship.
-        metadata={"origin_task_id": task.parent_task_id,
-                  "child_task_id": task.id, "task_memory": task_record_metadata("start", tool_call_id)},
-    ), provider_ctx)
+    with provider_call(provider_ctx, memory):
+        await memory.ingest(MemoryEvent(
+            kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.AGENT, address=parent_scope,
+            content=runtime_prompt("task_memory_record", record=dict(kind="start", task_id=task.id,
+                parent_task_id=task.parent_task_id or "", title=task.title, description=task.description or "", body="", outcome="")).strip(),
+            timestamp=ts, role="user",
+            # origin owns this dispatch; the child's parent is already represented
+            # by origin + child_task_id and by the rendered start label. It is not
+            # the owning task's parent relationship.
+            metadata={"origin_task_id": task.parent_task_id,
+                      "child_task_id": task.id, "task_memory": task_record_metadata("start", tool_call_id)},
+        ), provider_ctx)
     return ts, tool_call_id
 
 
@@ -180,9 +183,10 @@ async def _put_dispatch_result(memory, parent_scope, task, content: str, ts, pro
     result follows the child's closure, rather than sharing the start timestamp.
     The committed completion time keeps this position stable during recovery."""
     from ctx_weft.protocols import MemoryAddress, MemoryKind, MemoryScope
-    recs = await load_records(memory,
-        MemoryAddress(session_id=parent_scope.session_id, agent_id=parent_scope.agent_id),
-        MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
+    with provider_call(provider_ctx, memory):
+        recs = await load_records(memory,
+            MemoryAddress(session_id=parent_scope.session_id, agent_id=parent_scope.agent_id),
+            MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
     stale = [r.id for r in recs
              if (task_record_kind(r) == "result" or r.role == "tool")
              and (_is_frame_of(r, task) or task_record_group(r) == tool_call_id)]
@@ -200,19 +204,20 @@ async def _put_dispatch_result(memory, parent_scope, task, content: str, ts, pro
                       else getattr(task, "finished_at", None) or now_utc())
         result_ts = _as_utc(completion) + timedelta(microseconds=3)
     # v2 P3d：旧 ack 遗忘 + 终态写入一次原子 fold（stale 空 = 纯写入）
-    await memory.fold(stale, [
-        MemoryEvent(
-            kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.AGENT, address=parent_scope,
-            content=runtime_prompt("task_memory_record", record=dict(kind="result", task_id=task.id,
-                parent_task_id="", title=task.title, description="", body=content, outcome="")).strip(),
-            timestamp=result_ts, role="user", id=result_id,
-            metadata={"origin_task_id": task.parent_task_id,
-                      "child_task_id": task.id,
-                      "dispatch_state": "closed" if replace else "running",
-                      **({"observe_id": operation_id} if operation_id else {}),
-                      "task_memory": task_record_metadata("result", tool_call_id)},
-        ),
-    ], provider_ctx)
+    with provider_call(provider_ctx, memory):
+        await memory.fold(stale, [
+            MemoryEvent(
+                kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.AGENT, address=parent_scope,
+                content=runtime_prompt("task_memory_record", record=dict(kind="result", task_id=task.id,
+                    parent_task_id="", title=task.title, description="", body=content, outcome="")).strip(),
+                timestamp=result_ts, role="user", id=result_id,
+                metadata={"origin_task_id": task.parent_task_id,
+                          "child_task_id": task.id,
+                          "dispatch_state": "closed" if replace else "running",
+                          **({"observe_id": operation_id} if operation_id else {}),
+                          "task_memory": task_record_metadata("result", tool_call_id)},
+            ),
+        ], provider_ctx)
 
 
 async def ensure_dispatch_frame_at_start(state, ctx) -> None:
@@ -270,9 +275,10 @@ async def _is_short_leaf(memory, scope, task, loop_config, ctx, has_descendants:
     from ctx_weft.protocols import MemoryKind, MemoryScope
     # v2 P3a：全 task 层视图（对话+摘要+audit = 旧 _OWN_CONV_TYPES 五类型）一次取回，
     # assistant 轮次与 token 估算共用。
-    records = await load_records(memory,
-        scope, MemoryScope.TASK, ctx.provider_ctx,
-        kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.SUMMARY, MemoryKind.TOOL_AUDIT])
+    with provider_call(ctx.provider_ctx, memory):
+        records = await load_records(memory,
+            scope, MemoryScope.TASK, ctx.provider_ctx,
+            kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.SUMMARY, MemoryKind.TOOL_AUDIT])
     n_assistant = sum(
         1 for r in records
         if r.kind is MemoryKind.CONVERSATION_TURN and r.role == "assistant"
@@ -290,8 +296,8 @@ async def _is_short_leaf(memory, scope, task, loop_config, ctx, has_descendants:
 
 async def finalize_task_memory(memory, state, task, mem_content: str, outcome: str, ctx,
                                *, act_recap: str, task_summary: str,
-                               has_llm_summary: bool = True) -> list:
-    """finish 时调用：算 short / descendants 后委派 _close_one。返回事件列表。
+                               has_llm_summary: bool = True) -> list[str]:
+    """finish 时计算 short / descendants，返回已完成的记忆写入来源。
 
     task-resident（spec 2026-06-28）：short 不再 gate 合成/supersede——每个结束 task 都写
     finish 对、body 留 task 层。`short` 仅算出后透传给 _close_one（Task 2 用于 body raw-vs-压末段）。
@@ -330,9 +336,10 @@ async def _supersede_final_raw_segment(memory, scope, provider_ctx) -> None:
 """
     from ctx_weft.protocols import MemoryKind, MemoryScope
     # v2 P3a：升序视图（对话 + audit，SUMMARY 锚点天然不在），段界 = 末条 role=user 回合。
-    view = await load_records(memory,
-        scope, MemoryScope.TASK, provider_ctx,
-        kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.TOOL_AUDIT])
+    with provider_call(provider_ctx, memory):
+        view = await load_records(memory,
+            scope, MemoryScope.TASK, provider_ctx,
+            kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.TOOL_AUDIT])
     ids: list[str] = []
     for r in view:
         if r.kind is MemoryKind.CONVERSATION_TURN and r.role == "user":
@@ -340,16 +347,17 @@ async def _supersede_final_raw_segment(memory, scope, provider_ctx) -> None:
             continue
         ids.append(r.id)
     if ids:
-        await memory.fold(ids, [], provider_ctx)  # 纯遗忘（v2 P3d）；答复由 finish 对的锚点槽承载
+        with provider_call(provider_ctx, memory):
+            await memory.fold(ids, [], provider_ctx)  # 纯遗忘（v2 P3d）；答复由 finish 对的锚点槽承载
 
 
 async def _close_one(memory, state, task, mem_content: str, outcome: str, ctx,
                      *, short: bool, act_recap: str, task_summary: str,
-                     has_llm_summary: bool = True) -> list:
+                     has_llm_summary: bool = True) -> list[str]:
     """close 主体（task-resident，spec 2026-06-28）：bubble / 写 finish 对（不镜像 body）。
 
     每个结束 task 无条件写 finish 对、body 留 task 层（不 GC 子树）。长任务额外 supersede 末 raw
-    段（短任务留全 raw）——`short` 决定 body raw-vs-压末段（spec §3.2）。返回事件列表。
+    段（短任务留全 raw）——`short` 决定 body raw-vs-压末段（spec §3.2）。返回写入来源。
 
     延迟折叠（spec 2026-07-20）：`has_llm_summary=False`（规则 observe 占位）时末段 raw 不在
     close 时删；保留策略随 finish 对持久化，bg 替换真摘要后按原决定补删；bg 失败则
@@ -357,7 +365,7 @@ async def _close_one(memory, state, task, mem_content: str, outcome: str, ctx,
     """
     # A committed observation can be replayed after a crash during close. Its operation
     # identity gives finish slots, dispatch results and publications stable record IDs.
-    events: list[Any] = []
+    sources: list[str] = []
     same_agent = task.creator_agent_id == task.assigned_agent_id
     short = short or bool(getattr(state, "extra", {}).get("observe_keep_raw"))
     cross_agent = bool(task.parent_task_id) and not same_agent
@@ -390,11 +398,7 @@ async def _close_one(memory, state, task, mem_content: str, outcome: str, ctx,
                 operation_id=getattr(state, "extra", {}).get("observe_id", ""),
                 completed_at=completed_at,
             )
-            events.append(make_event(
-                state, EventType.MEMORY_INGESTED,
-                payload={"memory_event_type": MemoryEventType.AGENT_CONVERSATION_TURN.value,
-                         "source": "dispatch_result", "content_length": len(mem_content)},
-            ))
+            sources.append("dispatch_result")
         elif same_agent:
             # The terminal result closes the inline child capsule. It no longer
             # needs tool-call adjacency with the start label.
@@ -422,11 +426,7 @@ async def _close_one(memory, state, task, mem_content: str, outcome: str, ctx,
                                         summary_available=has_llm_summary,
                                         operation_id=getattr(state, "extra", {}).get("observe_id", ""),
                                         completed_at=completed_at)
-        events.append(make_event(
-            state, EventType.MEMORY_INGESTED,
-            payload={"memory_event_type": MemoryEventType.AGENT_CONVERSATION_TURN.value,
-                     "source": "root_finish_pair", "content_length": len(mem_content)},
-        ))
+        sources.append("root_finish_pair")
 
     # task-resident（spec 2026-06-28 §3.2）：body 留 task 层、不 GC 子树。
     # 长任务 supersede 末 raw 段（保留 USER_PROMPT/TASK_COMPACT_SUMMARY 锚点）；短任务留全 raw。
@@ -434,7 +434,7 @@ async def _close_one(memory, state, task, mem_content: str, outcome: str, ctx,
     # 走延迟折叠——slot 命中在 _synthesize_dispatch_pair 内已补删，登记路径等 bg 替换后补删。
     if not short and has_llm_summary:
         await _supersede_final_raw_segment(memory, state.scope, ctx.provider_ctx)
-    return events
+    return sources
 
 
 async def synthesize_cancel_closure(memory, session_id: str, task, provider_ctx, reason_text: str) -> None:
@@ -533,9 +533,10 @@ async def _synthesize_dispatch_pair(memory, scope, task, act_recap: str, task_su
               "outcome": outcome, "slot_count": len(slots), "observe_id": operation_id,
               "capsule_state": "full",
               "has_summary": bool((task_summary or act_recap).strip()) and summary_available is not False}
-    raw = await load_records(memory, MemoryAddress(session_id=scope.session_id, task_id=task.id,
-        agent_id=getattr(task, "assigned_agent_id", None) or scope.agent_id),
-        MemoryScope.TASK, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
+    with provider_call(provider_ctx, memory):
+        raw = await load_records(memory, MemoryAddress(session_id=scope.session_id, task_id=task.id,
+            agent_id=getattr(task, "assigned_agent_id", None) or scope.agent_id),
+            MemoryScope.TASK, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
     source = _final_reply_source(raw, _output_text(getattr(task, "outputs", None)))
     if source:
         policy["final_reply_record_id"] = source
@@ -544,19 +545,22 @@ async def _synthesize_dispatch_pair(memory, scope, task, act_recap: str, task_su
         event.id = record_id(operation_id, "finish_v1", scope, task.id, index)
     # A pre-upgrade producer may already have written part of its old closure.
     # Replace those rows atomically instead of retaining an orphan legacy pair.
-    existing = await load_records(memory,
-        MemoryAddress(session_id=scope.session_id, agent_id=scope.agent_id),
-        MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
+    with provider_call(provider_ctx, memory):
+        existing = await load_records(memory,
+            MemoryAddress(session_id=scope.session_id, agent_id=scope.agent_id),
+            MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
     legacy = [r.id for r in existing
               if r.metadata.get("origin_task_id") == task.id
               and not r.metadata.get("task_memory")
               and (task_record_group(r) == tool_call_id or
                    operation_id and r.metadata.get("finish_policy", {}).get("observe_id") == operation_id)]
     if legacy:
-        await memory.fold(legacy, slots, provider_ctx)
+        with provider_call(provider_ctx, memory):
+            await memory.fold(legacy, slots, provider_ctx)
     else:
         for event in slots:
-            await memory.ingest(event, provider_ctx)
+            with provider_call(provider_ctx, memory):
+                await memory.ingest(event, provider_ctx)
 
 
 
@@ -579,37 +583,46 @@ async def apply_task_close(
     因此不会各算一份、算歪一份。
     """
     from ctx_weft.core.utils.ids import record_id
-    events: list[Any] = []
     if "BlackboardPublished:" in getattr(state, "extra", {}).get("observe_effects", []):
-        return events
+        return []
     mem_content = _build_memory_content(task.outputs, task_summary or act_recap)
 
     # 统一 close：bubble / 自身残留 / 软删自身对话 / GC 子树（spec 2026-06-23）。
     # Only a genuine recap permits discarding the raw segment. Mechanical success
     # records the terminal status while retaining execution evidence.
-    events.extend(await finalize_task_memory(
+    sources = await finalize_task_memory(
         ctx.memory, state, task, mem_content, outcome, ctx,
         act_recap=act_recap, task_summary=task_summary,
         has_llm_summary=has_llm_summary,
-    ))
+    )
 
     # success 时发布 BLACKBOARD，供任何 agent 按 task_id 精确召回
-    if outcome == "success" and mem_content:
-        await ctx.memory.ingest(
-            MemoryEvent(
-                kind=MemoryKind.PUBLICATION, scope=MemoryScope.SESSION,
-                id=record_id(
-                    getattr(state, "extra", {}).get("observe_id", ""), "blackboard", task.id),
-                address=state.scope,
-                content=mem_content,
-                timestamp=now_utc(),
-                role="assistant",
-                topic=task.id,
-                metadata={"task_id": task.id, "title": task.title, "outcome": outcome,
-                          "parent_task_id": task.parent_task_id},
-            ),
-            ctx.provider_ctx,
-        )
+    publish = outcome == "success" and bool(mem_content)
+    if publish:
+        with provider_call(ctx.provider_ctx, ctx.memory):
+            await ctx.memory.ingest(
+                MemoryEvent(
+                    kind=MemoryKind.PUBLICATION, scope=MemoryScope.SESSION,
+                    id=record_id(
+                        getattr(state, "extra", {}).get("observe_id", ""), "blackboard", task.id),
+                    address=state.scope,
+                    content=mem_content,
+                    timestamp=now_utc(),
+                    role="assistant",
+                    topic=task.id,
+                    metadata={"task_id": task.id, "title": task.title, "outcome": outcome,
+                              "parent_task_id": task.parent_task_id},
+                ),
+                ctx.provider_ctx,
+            )
+    # Providers can emit during any write. Reserve sequences for the deferred
+    # step events only after all immediate provider events have been sent.
+    events = [make_event(
+        state, EventType.MEMORY_INGESTED,
+        payload={"memory_event_type": MemoryEventType.AGENT_CONVERSATION_TURN.value,
+                 "source": source, "content_length": len(mem_content)},
+    ) for source in sources]
+    if publish:
         events.append(make_event(
             state, EventType.BLACKBOARD_PUBLISHED,
             payload={"topic": task.id, "content_length": len(mem_content),

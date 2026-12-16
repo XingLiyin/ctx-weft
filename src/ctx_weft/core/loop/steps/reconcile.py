@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.assembler.prompts import runtime_prompt
 from ctx_weft.core.loop.driver import LoopContext, LoopState, Step, StepOutcome
 from ctx_weft.core.loop.steps._capabilities import resolve_and_bind
@@ -259,11 +260,12 @@ async def _dangling_tool_calls(memory, scope, provider_ctx) -> tuple[list[dict],
     """
     from ctx_weft.protocols import MemoryAddress, MemoryKind, MemoryScope
 
-    view = await load_records(memory,
-        MemoryAddress(session_id=scope.session_id, task_id=scope.task_id,
-                      agent_id=scope.agent_id),
-        MemoryScope.TASK, provider_ctx,
-    )
+    with provider_call(provider_ctx, memory):
+        view = await load_records(memory,
+            MemoryAddress(session_id=scope.session_id, task_id=scope.task_id,
+                          agent_id=scope.agent_id),
+            MemoryScope.TASK, provider_ctx,
+        )
     # 升序视图："最近一个 assistant turn" = 末条 role=assistant 的 CONVERSATION_TURN。
     # 必须按 kind 排除 SUMMARY——task 层段摘要 role 同为 assistant（自述体），会被误认。
     last_asst = next(

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.assembler.sources._history import record_to_history_block
 from ctx_weft.protocols import MemoryAddress, MemoryKind, MemoryRecord, MemoryScope
 
@@ -74,8 +75,9 @@ class AgentRecallSource:
                                 agent_id=request.scope.agent_id)
         end = extra.get("observe_end_at")
         for scope in (MemoryScope.TASK, MemoryScope.AGENT):
-            ids = await deps.memory.load_view_ids(
-                address, scope, deps.provider_ctx, kinds=list(_VIEW_TASK_KINDS), end_at=end)
+            with provider_call(deps.provider_ctx, deps.memory):
+                ids = await deps.memory.load_view_ids(
+                    address, scope, deps.provider_ctx, kinds=list(_VIEW_TASK_KINDS), end_at=end)
             for record_id in ids:
                 if record_id in excluded:
                     continue

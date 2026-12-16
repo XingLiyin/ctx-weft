@@ -95,11 +95,6 @@ class RecognizeIntentStep(Step):
             "target_task_id": target_task_id,
         }))
 
-        # req_id：与 gateway 内部用同一个确定性公式独立算出——两边都在「本次 LLM 调用的
-        # 任何事件被发射之前」求值（此处在调用 stream_llm_resilient 之前；gateway 侧在其
-        # while 重试循环、也就是第一次 emit 之前），故 state.sequence_counter 两处读到同一个
-        # 值，天然一致（同 act.py::_run_llm_turn / compact.py::summarize_for_compact 的手法）。
-        req_id = llm_request_id(state)
         model, llm_account = resolve_llm_identity(state)
 
         from ctx_weft.protocols import ToolCall
@@ -107,11 +102,15 @@ class RecognizeIntentStep(Step):
         # Compilation and budgeting happen before any LLM request events.
         try:
             llm_request = await build_llm_request(ctx, state, inputs)
+        except PersistenceUnavailableError:
+            raise
         except Exception:
             logger.exception(
                 "RecognizeIntentStep: request construction failed for task %s", target_task_id)
             return StepOutcome(next_step=None)
 
+        # Provider calls during compilation can advance the run sequence.
+        req_id = llm_request_id(state)
         stream = ensure_collected_stream(stream_llm_resilient(ctx, state, llm_request, inputs=inputs))
         registry = StepDriver.for_context(ctx).executions
         try:

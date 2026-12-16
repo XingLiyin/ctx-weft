@@ -13,6 +13,7 @@ from ctx_weft.core.capabilities.resolver import CapabilityResolver
 from ctx_weft.core.capabilities.control_tools import ControlCapabilityProvider
 from ctx_weft.core.capabilities.skill_executor import SkillExecutorCapabilityProvider
 from ctx_weft.core.models.task import NormalTaskSettings
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.registry import ResolvedProviders
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,9 @@ async def resolve_capabilities(state, ctx) -> list:
             continue
         if isinstance(p, SkillExecutorCapabilityProvider) and not skill_name:
             continue
-        for cap in await p.list(ctx.provider_ctx):
+        with provider_call(ctx.provider_ctx, p):
+            caps = await p.list(ctx.provider_ctx)
+        for cap in caps:
             cap.validate_for(p.name)
             if not cap.matches_policy(forbidden_ids):
                 builtin_caps.append(cap)

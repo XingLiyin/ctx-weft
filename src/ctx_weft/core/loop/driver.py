@@ -10,14 +10,15 @@ import copy
 import dataclasses
 import logging
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ctx_weft.core.assembler import ContextAssembler, PromptContext
+from ctx_weft.core.events.provider_emitter import bind_provider_events, provider_call
 from ctx_weft.core.models.agent import Agent
 from ctx_weft.core.models.session import Session
 from ctx_weft.core.models.task import Task
@@ -410,6 +411,27 @@ def make_event(
     return ev
 
 
+@contextmanager
+def _step_provider_events(
+    state: LoopState, ctx: LoopContext, step_id: str | None,
+) -> Iterator[None]:
+    """Install the same provider context on the step's local loop and assembler."""
+    root = getattr(ctx, "provider_ctx", None)
+    if not isinstance(root, ProviderContext) or root.extra.get("prompt_diagnostic"):
+        yield
+        return
+
+    def create_event(payload: dict[str, Any]) -> Event:
+        return make_event(state, EventType.PROVIDER_EVENT, payload, causation_id=step_id)
+
+    with bind_provider_events(root, ctx.event_bus, create_event) as bound:
+        ctx.provider_ctx = bound
+        if isinstance(getattr(ctx, "assembler", None), ContextAssembler):
+            deps = dataclasses.replace(ctx.assembler.deps, provider_ctx=bound)
+            ctx.assembler = dataclasses.replace(ctx.assembler, deps=deps)
+        yield
+
+
 async def ingest_or_stage(
     memory: Any, event: "MemoryEvent", provider_ctx: Any, *,
     task_manager: Any, task_id: str,
@@ -425,7 +447,8 @@ async def ingest_or_stage(
     stage = getattr(task_manager, "stage_memory", None)   # 宿主/测试的 TM 替身可能没有
     if stage is not None and task_id and stage(task_id, memory, event, provider_ctx):
         return
-    await memory.ingest(event, provider_ctx)
+    with provider_call(provider_ctx, memory):
+        await memory.ingest(event, provider_ctx)
 
 
 def task_prompt_record_id(task_id: str, content: "str | list[Any]") -> str:
@@ -565,12 +588,16 @@ class StepDriver:
         return await self._execute_step(step, state, local_ctx, foreground=True)
 
     async def _execute_step(self, step, state, ctx, *, foreground):
+        step_id = None
         if foreground:
-            await ctx.event_bus.emit(make_event(
+            started = make_event(
                 state, EventType.STEP_STARTED, {"step_name": step.name},
-                origin=EventOrigin.LOOP_DRIVER))
+                origin=EventOrigin.LOOP_DRIVER)
+            step_id = started.id
+            await ctx.event_bus.emit(started)
         try:
-            outcome = await step.execute(state, ctx)
+            with _step_provider_events(state, ctx, step_id):
+                outcome = await step.execute(state, ctx)
             if not foreground and outcome.next_step is not None:
                 raise ValueError("A background step cannot advance the foreground chain")
         except Exception as exc:
@@ -766,6 +793,9 @@ class StepDriver:
                 yield outcome
                 next_step_name = outcome.next_step
         finally:
+            # The caller also folds patches and writes the terminal run events.
+            # Publish the last sequence even when a step parks without yielding.
+            initial_state.sequence_counter = state.sequence_counter
             # Wake close observers even when cancellation/failure skips FinalizeStep.
             # They must re-read durable slots, never infer success from this signal.
             self.executions.notify_finish(state.task.id)

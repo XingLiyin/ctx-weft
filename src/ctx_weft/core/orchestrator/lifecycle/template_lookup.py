@@ -18,6 +18,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from ctx_weft.core.events.provider_emitter import provider_call
+from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.core.models.errors import TemplateNotFoundError
 from ctx_weft.protocols.capability import (
     AgentCapability, AgentCapabilityProvider,
@@ -61,7 +63,10 @@ class TemplateLookup:
         单 provider list() 失败 → log + 跳过（与装配路径吞异常口径一致）。"""
         for p in self._agent_providers():
             try:
-                caps = await p.list(ctx)
+                with provider_call(ctx, p):
+                    caps = await p.list(ctx)
+            except PersistenceUnavailableError:
+                raise
             except Exception:
                 logger.exception("TemplateLookup: provider %r list() failed", p.name)
                 continue
@@ -133,7 +138,8 @@ class TemplateLookup:
         provider_name, local_name = ref.rsplit(":", 1)
         for p in providers:
             if p.name == provider_name:
-                return await p.get_template(local_name, version, ctx)
+                with provider_call(ctx, p):
+                    return await p.get_template(local_name, version, ctx)
         return None
 
     async def _complete_bare_id(
@@ -144,7 +150,10 @@ class TemplateLookup:
         found: list[tuple[str, AgentTemplate]] = []
         for p in providers:
             try:
-                template = await p.get_template(ref, version, ctx)
+                with provider_call(ctx, p):
+                    template = await p.get_template(ref, version, ctx)
+            except PersistenceUnavailableError:
+                raise
             except Exception:
                 logger.exception(
                     "TemplateLookup: provider %r get_template(%r) failed during "

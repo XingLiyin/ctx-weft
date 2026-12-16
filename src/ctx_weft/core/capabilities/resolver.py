@@ -14,6 +14,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from ctx_weft.core.events.provider_emitter import provider_call
+from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.protocols.capability import Capability, CapabilityProvider
 
 if TYPE_CHECKING:
@@ -46,7 +48,10 @@ class CapabilityResolver:
             if not isinstance(p, ToolCapabilityProvider):
                 continue
             try:
-                caps = await p.list(ctx)
+                with provider_call(ctx, p):
+                    caps = await p.list(ctx)
+            except PersistenceUnavailableError:
+                raise
             except Exception:
                 continue
             for cap in caps:
@@ -91,7 +96,10 @@ class CapabilityResolver:
         retrieved: list[Capability] = []
         for provider in providers:
             try:
-                candidates = await provider.retrieve(ctx)
+                with provider_call(ctx, provider):
+                    candidates = await provider.retrieve(ctx)
+            except PersistenceUnavailableError:
+                raise
             except Exception:
                 logger.exception(
                     "CapabilityResolver: provider '%s'.retrieve() failed", provider.name
@@ -129,7 +137,10 @@ class CapabilityResolver:
         match = None
         for provider in providers:
             try:
-                caps = await provider.list(ctx)
+                with provider_call(ctx, provider):
+                    caps = await provider.list(ctx)
+            except PersistenceUnavailableError:
+                raise
             except Exception:
                 logger.exception(
                     "CapabilityResolver: provider '%s'.list() failed", provider.name

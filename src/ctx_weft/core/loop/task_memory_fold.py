@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from datetime import timedelta
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.assembler.prompts import runtime_prompt
 from ctx_weft.core.media import placeholder_refs
 from ctx_weft.core.assembler.legacy_task_memory import (
@@ -93,9 +94,10 @@ def build_finish_slots(*, scope, task_id: str, parent_task_id, title: str, outco
 async def find_finish_target(memory, provider_ctx, scope, task_id, *, legacy_outcome="success"):
     """Read a complete persisted finish pair; partial writes are not ready."""
     from ctx_weft.protocols import MemoryKind, MemoryScope
-    turns = await load_records(memory,
-        MemoryAddress(session_id=scope.session_id, agent_id=scope.agent_id),
-        MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
+    with provider_call(provider_ctx, memory):
+        turns = await load_records(memory,
+            MemoryAddress(session_id=scope.session_id, agent_id=scope.agent_id),
+            MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN])
     own = [r for r in turns if r.metadata.get("origin_task_id") == task_id]
     for record in reversed(own):
         if task_record_kind(record) != "finish" or not record.metadata.get("task_memory"):
@@ -137,10 +139,11 @@ async def replace_finish_report(memory, provider_ctx, scope, task_id: str,
 
     from ctx_weft.protocols import MemoryEvent, MemoryKind, MemoryScope
 
-    turns = await load_records(memory,
-        MemoryAddress(session_id=scope.session_id, agent_id=scope.agent_id),
-        MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN],
-    )
+    with provider_call(provider_ctx, memory):
+        turns = await load_records(memory,
+            MemoryAddress(session_id=scope.session_id, agent_id=scope.agent_id),
+            MemoryScope.AGENT, provider_ctx, kinds=[MemoryKind.CONVERSATION_TURN],
+        )
     tagged = [r for r in turns if r.metadata.get("origin_task_id") == task_id
               and r.metadata.get("task_memory") and task_record_group(r) == tool_call_id]
     asst = [r for r in turns
@@ -202,4 +205,5 @@ async def replace_finish_report(memory, provider_ctx, scope, task_id: str,
             event.id = record_id(operation_id, "replace_finish_v1", scope, task_id, index)
         if any(r.id == events[0].id for r in (*recap_slot, *asst, *tool)):
             return
-    await memory.fold([r.id for r in (*recap_slot, *asst, *tool)], events, provider_ctx)
+    with provider_call(provider_ctx, memory):
+        await memory.fold([r.id for r in (*recap_slot, *asst, *tool)], events, provider_ctx)

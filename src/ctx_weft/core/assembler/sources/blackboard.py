@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.utils.ids import generate_id
 
 if TYPE_CHECKING:
@@ -35,11 +36,12 @@ class BlackboardSource:
         from ctx_weft.core.assembler.assembler import ContextBlock
 
         # 1) 当前 task 订阅的相关任务结果（子任务 + 同 plan 前序）；只取本 task 的订阅 + session 级
-        subscriptions = await deps.memory.list_subscriptions(
-            session_id=request.session.id,
-            ctx=deps.provider_ctx,
-            task_id=request.task.id,
-        )
+        with provider_call(deps.provider_ctx, deps.memory):
+            subscriptions = await deps.memory.list_subscriptions(
+                session_id=request.session.id,
+                ctx=deps.provider_ctx,
+                task_id=request.task.id,
+            )
 
         for sub in subscriptions:
             # 按 intent 决定 block 落位
@@ -50,11 +52,12 @@ class BlackboardSource:
             else:  # subtask / predecessor — 相关任务结果，intent 透传给 composer 分段渲染
                 kind = "blackboard"
 
-            records, _new_cursor = await deps.memory.recall_topic(
-                topic=sub.topic,
-                since=sub.cursor,
-                ctx=deps.provider_ctx,
-            )
+            with provider_call(deps.provider_ctx, deps.memory):
+                records, _new_cursor = await deps.memory.recall_topic(
+                    topic=sub.topic,
+                    since=sub.cursor,
+                    ctx=deps.provider_ctx,
+                )
             # 注意：cursor 更新由 PrepareStep 完成后批量提交；这里只读
 
             for record in records:

@@ -40,21 +40,25 @@ def _snapshot_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
         return {}
     if not isinstance(metadata, dict):
         raise TypeError("Event metadata must be a dictionary")
-    if not metadata:
+    return _snapshot_object(metadata)
+
+
+def _snapshot_object(data: dict[str, Any]) -> dict[str, Any]:
+    if not data:
         return {}
 
     def check_keys(value):
         if isinstance(value, dict):
             if any(not isinstance(key, str) for key in value):
-                raise TypeError("Event metadata keys must be strings")
+                raise TypeError("Event object keys must be strings")
             for child in value.values():
                 check_keys(child)
         elif isinstance(value, (list, tuple)):
             for child in value:
                 check_keys(child)
 
-    check_keys(metadata)
-    return json.loads(json.dumps(metadata, ensure_ascii=False, allow_nan=False))
+    check_keys(data)
+    return json.loads(json.dumps(data, ensure_ascii=False, allow_nan=False))
 
 
 @dataclass
@@ -181,6 +185,7 @@ class EventType(StrEnum):
     SPAWN_REJECTED = "SpawnRejected"
     # ── Context 域 ──
     PREPARE_COMPLETED = "PrepareCompleted"
+    PROVIDER_EVENT = "ProviderEvent"
     CONTEXT_TOKENS_ESTIMATED = "ContextTokensEstimated"
     CONTEXT_ASSEMBLED = "ContextAssembled"
     # ── LLM 域 ──

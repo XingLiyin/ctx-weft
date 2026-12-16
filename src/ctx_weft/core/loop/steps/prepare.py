@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.assembler import ContextRequest
 from ctx_weft.core.loop.commit import commit_round, defer_until_commit
 from ctx_weft.core.loop.driver import (
@@ -36,7 +37,7 @@ from ctx_weft.core.utils.estimate import (
     estimate_tool_calls_tokens,
 )
 from ctx_weft.protocols import load_records
-from ctx_weft.protocols.events import EventType
+from ctx_weft.protocols.events import EventType, PersistenceUnavailableError
 
 
 def _estimate_record_tokens(r, count: Callable[[str], int] | None = None) -> int:
@@ -186,8 +187,9 @@ class PrepareStep(Step):
                 # v2 P3a：TASK 视图 + user/assistant 回合谓词（= 旧 USER_PROMPT+LLM_RESPONSE
                 # 口径，与 act._account_tokens 的 context_message_count 对齐）。升序视图：
                 # 基线计数之后的即新增记录。
-                view = await load_records(ctx.memory,
-                    state.scope, MemoryScope.TASK, ctx.provider_ctx)
+                with provider_call(ctx.provider_ctx, ctx.memory):
+                    view = await load_records(ctx.memory,
+                        state.scope, MemoryScope.TASK, ctx.provider_ctx)
                 convo = [
                     r for r in view
                     if r.kind is MemoryKind.CONVERSATION_TURN and r.role in ("user", "assistant")
@@ -201,6 +203,8 @@ class PrepareStep(Step):
                 count = ctx.llm.tokenizer.count
                 delta = sum(_estimate_record_tokens(r, count) for r in new_records)
                 return guard.context_tokens + delta, True
+            except PersistenceUnavailableError:
+                raise
             except Exception:
                 pass
 

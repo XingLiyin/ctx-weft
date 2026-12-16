@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.protocols.content import content_to_text
 from ctx_weft.core.utils.ids import generate_id
 
@@ -40,12 +41,13 @@ class SemanticRecallSource:
         if not query:
             return
 
-        records = await deps.memory.recall_semantic(
-            query=query,
-            scope=request.scope,
-            top_k=self._top_k,
-            ctx=deps.provider_ctx,
-        )
+        with provider_call(deps.provider_ctx, deps.memory):
+            records = await deps.memory.recall_semantic(
+                query=query,
+                scope=request.scope,
+                top_k=self._top_k,
+                ctx=deps.provider_ctx,
+            )
 
         for record in records:
             yield ContextBlock(

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from .capability import CapabilityProvider
@@ -26,6 +26,12 @@ class Citation:
 
 
 # ── ProviderContext ────────────────────────────────────────────────────────────
+
+
+class ProviderEventEmitter(Protocol):
+    """Execution-owned event writer. Providers use ProviderContext.emit_event."""
+
+    async def emit(self, name: str, data: dict[str, Any], *, version: int = 1) -> None: ...
 
 
 @dataclass
@@ -53,6 +59,17 @@ class ProviderContext:
     extra: dict[str, Any] = field(default_factory=dict)
     binding_revision: str = ""  # execution version of the selected tool, set by gateway
 
+    async def emit_event(self, name: str, data: dict[str, Any], *, version: int = 1) -> None:
+        """Publish JSON data through the current step's bus and round gate.
+
+        No-op outside an active provider call, including historical diagnostics.
+        The engine owns the envelope and identifies the calling provider.
+        """
+        ref = getattr(self, "_event_emitter_ref", None)
+        emitter: ProviderEventEmitter | None = ref() if ref is not None else None
+        if emitter is not None and not self.extra.get("prompt_diagnostic"):
+            await emitter.emit(name, data, version=version)
+
     @property
     def capability_providers(self) -> tuple[CapabilityProvider, ...]:
         """Ordered execution members. Empty before resolution or after release."""
@@ -67,4 +84,5 @@ class ProviderContext:
         scope = ("tenant_id", "session_id", "task_id", "agent_id", "agent_template_id")
         if all(getattr(self, k) == getattr(child, k) for k in scope):
             child._resolved_ref = getattr(self, "_resolved_ref", None)
+            child._event_emitter_ref = getattr(self, "_event_emitter_ref", None)
         return child

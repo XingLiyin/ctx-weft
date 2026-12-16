@@ -15,6 +15,7 @@ from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.assembler import ContextRequest, ReviewIntent
 from ctx_weft.core.assembler.prompts import runtime_prompt
 from ctx_weft.core.capabilities.control_tools import REPORT_OBSERVATION_NAME
@@ -55,7 +56,7 @@ from ctx_weft.core.utils.verdict import (
     normalize_verdict,
 )
 from ctx_weft.protocols import LLMMessage, MemoryScope, load_records
-from ctx_weft.protocols.events import EventType
+from ctx_weft.protocols.events import EventType, PersistenceUnavailableError
 
 if TYPE_CHECKING:
     from ctx_weft.core.assembler.context import PromptContext
@@ -167,6 +168,8 @@ class ObserveStep(Step):
                 and (boundary == "task_switch" or not judge_task or self._should_use_llm(state))):
             try:
                 result = await self._llm_observe(state, ctx, events)
+            except PersistenceUnavailableError:
+                raise
             except Exception as exc:
                 logger.warning("ObserveStep LLM failed; retaining raw history: %s", exc)
         if judge_task:
@@ -264,14 +267,11 @@ class ObserveStep(Step):
         loop = asyncio.get_running_loop()
 
         for round_num in range(max_rounds):
-            # req_id：与 llm_gateway.stream_llm_resilient 内部同一确定性公式独立算出（同
-            # act.py._run_llm_turn 的手法）——两边都在本次 LLM 调用任何事件发射前求值，故
-            # state.sequence_counter 两处读到同一个值，天然一致，不需要新增参数或跨函数传值。
-            req_id = llm_request_id(state)
-
             llm_request = await build_llm_request(
                 ctx, state, inputs, appended_messages=appended_messages,
                 baseline_msg_count=baseline_msg_count, turn=round_num)
+            # Provider calls during compilation can advance the run sequence.
+            req_id = llm_request_id(state)
             sent_msg_count = len(llm_request.messages)
             tools = llm_request.tools
             # turn：gateway 从 metadata["turn"] 取（spec §9.4 统一口径：LLM_* 事件一律用 turn，
@@ -528,10 +528,11 @@ class ObserveStep(Step):
             view = [r for r in view if r.scope == MemoryScope.TASK and r.address.task_id == state.task.id
                     and r.kind in (MemoryKind.CONVERSATION_TURN, MemoryKind.TOOL_AUDIT)]
         else:
-            view = await load_records(ctx.memory,
-                state.scope, MemoryScope.TASK, ctx.provider_ctx,
-                kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.TOOL_AUDIT],
-            )
+            with provider_call(ctx.provider_ctx, ctx.memory):
+                view = await load_records(ctx.memory,
+                    state.scope, MemoryScope.TASK, ctx.provider_ctx,
+                    kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.TOOL_AUDIT],
+                )
         # 段结束时间（2026-09-22，同 `segment_fold`）：只认这段后台 observe 开跑时就已存在
         # 的记录。不设限的话，人中途说的话会成为新段界，把「当前段」判成空段而误判为短段。
         if segment_end_at is not None:
@@ -591,10 +592,11 @@ class ObserveStep(Step):
             )
             return
         # 与后台观察共用段作用域原子折叠，保护 user 回合与既有摘要。
-        result = await ctx.memory.organize(
-            ctx.provider_ctx, operation="fold_segment", summary=summary,
-            record_ids=await _segment_input_ids(state, ctx),
-        )
+        with provider_call(ctx.provider_ctx, ctx.memory):
+            result = await ctx.memory.organize(
+                ctx.provider_ctx, operation="fold_segment", summary=summary,
+                record_ids=await _segment_input_ids(state, ctx),
+            )
         events.append(make_event(state, EventType.MEMORY_COMPACTED, payload={
             "events_before": result.records_before,
             "events_after": result.records_after,
@@ -653,10 +655,11 @@ class ObserveStep(Step):
             # 正常运行时该段刚产生 raw、计数 > 0，护栏为 no-op。
             if not completion and boundary not in CLOSE_BOUNDARIES and boundary != "task_switch":
                 from ctx_weft.protocols import MemoryKind
-                view = await load_records(ctx.memory,
-                    state.scope, MemoryScope.TASK, ctx.provider_ctx,
-                    kinds=[MemoryKind.CONVERSATION_TURN],
-                )
+                with provider_call(ctx.provider_ctx, ctx.memory):
+                    view = await load_records(ctx.memory,
+                        state.scope, MemoryScope.TASK, ctx.provider_ctx,
+                        kinds=[MemoryKind.CONVERSATION_TURN],
+                    )
                 # 旧口径 = LLM_RESPONSE 计数 = assistant 回合
                 n_raw = sum(1 for r in view if r.role == "assistant")
                 if n_raw == 0 and not judging:
@@ -724,11 +727,14 @@ class ObserveStep(Step):
                         if (state.task.status != "CANCELED" and not (
                                 ctx.task_manager is not None and hasattr(ctx.task_manager, "is_task_tree_canceled")
                                 and ctx.task_manager.is_task_tree_canceled(state.task.id))):
-                            await ctx.memory.organize(
-                                ctx.provider_ctx, operation="fold_segment", summary=act_recap,
-                                record_ids=await _segment_input_ids(state, ctx),
-                            )
+                            with provider_call(ctx.provider_ctx, ctx.memory):
+                                await ctx.memory.organize(
+                                    ctx.provider_ctx, operation="fold_segment", summary=act_recap,
+                                    record_ids=await _segment_input_ids(state, ctx),
+                                )
                 return self._outcome(observation)
+            except PersistenceUnavailableError:
+                raise
             except Exception:
                 if state.extra.get("observe_completion"):
                     raise
@@ -910,11 +916,12 @@ async def _segment_input_ids(state, ctx):
     end = options.get("segment_end_at")
     if isinstance(end, str):
         end = datetime.fromisoformat(end)
-    return await ctx.memory.load_view_ids(
-        state.scope, MemoryScope.TASK, ctx.provider_ctx,
-        kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.SUMMARY, MemoryKind.TOOL_AUDIT],
-        end_at=end or _execution(ctx).started_at,
-    )
+    with provider_call(ctx.provider_ctx, ctx.memory):
+        return await ctx.memory.load_view_ids(
+            state.scope, MemoryScope.TASK, ctx.provider_ctx,
+            kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.SUMMARY, MemoryKind.TOOL_AUDIT],
+            end_at=end or _execution(ctx).started_at,
+        )
 
 
 async def _out_of_band_continue(state, ctx, meta):
@@ -925,9 +932,10 @@ async def _out_of_band_continue(state, ctx, meta):
         async with StepDriver.for_context(ctx).executions.task_guard(state.task.id, "finish_report"):
             if ctx.task_manager.is_task_tree_canceled(state.task.id):
                 return
-            await ctx.memory.organize(
-                ctx.provider_ctx, operation="fold_segment", summary=recap,
-                record_ids=await _segment_input_ids(state, ctx))
+            with provider_call(ctx.provider_ctx, ctx.memory):
+                await ctx.memory.organize(
+                    ctx.provider_ctx, operation="fold_segment", summary=recap,
+                    record_ids=await _segment_input_ids(state, ctx))
     if ctx.task_manager.is_task_tree_canceled(state.task.id):
         return
     await _close_park_bubble(state, ctx, message="")
@@ -1273,14 +1281,16 @@ async def capture_context(state, ctx, options):
     async with assistant_memory_checkpoint(state, ctx):
         record_ids = []
         for scope in (MemoryScope.TASK, MemoryScope.AGENT):
-            record_ids.extend(await ctx.memory.load_view_ids(
-                MemoryAddress(session_id=state.session.id, agent_id=state.scope.agent_id),
-                scope, ctx.provider_ctx,
-                kinds=([MemoryKind.CONVERSATION_TURN, MemoryKind.SUMMARY, MemoryKind.TOOL_AUDIT]
-                       if scope == MemoryScope.TASK else None), end_at=end))
+            with provider_call(ctx.provider_ctx, ctx.memory):
+                record_ids.extend(await ctx.memory.load_view_ids(
+                    MemoryAddress(session_id=state.session.id, agent_id=state.scope.agent_id),
+                    scope, ctx.provider_ctx,
+                    kinds=([MemoryKind.CONVERSATION_TURN, MemoryKind.SUMMARY, MemoryKind.TOOL_AUDIT]
+                           if scope == MemoryScope.TASK else None), end_at=end))
         if fixed is not None:
             extra_ids = set(record_ids) - set(fixed)
-            extra = await ctx.memory.read_records(list(extra_ids), ctx.provider_ctx) if extra_ids else []
+            with provider_call(ctx.provider_ctx, ctx.memory):
+                extra = await ctx.memory.read_records(list(extra_ids), ctx.provider_ctx) if extra_ids else []
             if any(r.scope == MemoryScope.TASK and r.kind == MemoryKind.CONVERSATION_TURN
                    and r.role == "assistant" for r in extra):
                 # Never expand an old summary's fold pool to newly repaired raw.
@@ -1290,7 +1300,8 @@ async def capture_context(state, ctx, options):
                 state.extra["observe_keep_raw"] = True  # Legacy summary has no proven input set.
             options["context_record_ids"] = record_ids
         if options.get("reply_anchor") is not None and "fork_base_record_ids" not in options:
-            rows = await ctx.memory.read_records(options["context_record_ids"], ctx.provider_ctx)
+            with provider_call(ctx.provider_ctx, ctx.memory):
+                rows = await ctx.memory.read_records(options["context_record_ids"], ctx.provider_ctx)
             options["fork_base_record_ids"] = [r.id for r in rows if r.scope == MemoryScope.AGENT]
     state.extra["assistant_context_checked"] = checked
     from copy import copy
@@ -1309,7 +1320,8 @@ async def context_records(state, ctx):
     cached = state.extra.get("observe_record_cache")
     if cached is not None and cached[0] == key:
         return cached[1]
-    records = await ctx.memory.read_records(ids, ctx.provider_ctx)
+    with provider_call(ctx.provider_ctx, ctx.memory):
+        records = await ctx.memory.read_records(ids, ctx.provider_ctx)
     if set(ids) != {r.id for r in records}:
         raise RuntimeError("observe context contains missing immutable memory records")
     state.extra["observe_record_cache"] = (key, records)

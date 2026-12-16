@@ -45,6 +45,7 @@ def _assert_module_does_not_import_core(module: object, label: str) -> None:
     """
     import ast
     import inspect
+    from importlib.util import resolve_name
 
     source = inspect.getsource(module)
     tree = ast.parse(source)
@@ -53,6 +54,8 @@ def _assert_module_does_not_import_core(module: object, label: str) -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             mod = node.module or ""
+            if node.level:
+                mod = resolve_name("." * node.level + mod, module.__package__)
             if mod == "ctx_weft.core" or mod.startswith("ctx_weft.core."):
                 violations.append(f"line {node.lineno}: from {mod} import ...")
             elif mod == "ctx_weft":
@@ -77,6 +80,13 @@ def test_protocols_events_does_not_import_core() -> None:
     import ctx_weft.protocols.events as pe
 
     _assert_module_does_not_import_core(pe, "protocols/events.py")
+
+
+def test_provider_emitter_has_no_reverse_core_imports() -> None:
+    """The driver supplies the event factory. Even local imports would close the cycle."""
+    from ctx_weft.core.events import provider_emitter
+
+    _assert_module_does_not_import_core(provider_emitter, "core/events/provider_emitter.py")
 
 
 def test_providers_events_does_not_import_core() -> None:
@@ -319,7 +329,7 @@ def test_deleted_shims_do_not_come_back() -> None:
     import importlib
 
     # 2026-09-11（reliability-wp3，spec: event-commit）有意恢复 `ctx_weft.core.events`
-    # **作为编排子包**（仅 commit_gate.py——提交门，方案 §8-WP3 明令「位于编排层」）。
+    # **作为编排子包**，现包含提交门与 Provider 事件发送器。
     # 本用例防的仍是 re-export shim 复活：core/events/__init__.py 不得转发任何契约
     # 符号（契约唯一路径 protocols.events），shim 子模块（types/bus）仍然必须不存在。
     for mod in ("ctx_weft.core.events.types",
@@ -329,7 +339,7 @@ def test_deleted_shims_do_not_come_back() -> None:
             raise AssertionError(f"{mod} 应当已删除——re-export shim 禁止复活")
         except ImportError:
             pass
-    import ctx_weft.core.events as _ce  # noqa: F401 —— 编排子包本身存在（仅提交门）
+    import ctx_weft.core.events as _ce
     assert not [n for n in getattr(_ce, "__all__", []) or []
                 if n not in ()], "core/events 不得 re-export 契约符号"
     _banned = ("Event", "EventBus", "EventStore", "EventType", "RunSnapshot")

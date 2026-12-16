@@ -40,7 +40,7 @@ from ctx_weft.protocols.capability import (
     ToolCapability,
     ToolCapabilityProvider,
 )
-from ctx_weft.protocols.context import Citation, ProviderContext
+from ctx_weft.protocols.context import Citation, ProviderContext, ProviderEventEmitter
 from ctx_weft.protocols.providers import (
     ProviderResolver, ProviderSet, ToolRegistration,
 )
@@ -215,6 +215,7 @@ __all__ = [
     "Citation",
     "ImagePart",
     "ProviderContext",
+    "ProviderEventEmitter",
     "ProviderResolver",
     "ProviderSet",
     "ToolRegistration",

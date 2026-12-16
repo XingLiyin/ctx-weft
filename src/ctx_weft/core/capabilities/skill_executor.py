@@ -17,6 +17,8 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
+from ctx_weft.core.events.provider_emitter import provider_call
+from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.core.capabilities._text_window import window_text
 from ctx_weft.core.capabilities.schema import extract_schema
 from ctx_weft.protocols.capability import (
@@ -171,16 +173,19 @@ class SkillExecutorCapabilityProvider(ToolCapabilityProvider):
             if not isinstance(p, SkillCapabilityProvider):
                 continue
             try:
-                for cap in await p.list(ctx):
-                    if isinstance(cap, SkillCapability):
-                        cap.validate_for(p.name)
-                        if cap.qualified_name != skill_ref:
-                            continue
-                        if cap.requires_retrieval:
-                            key = (p.name, cap.id, skill_ref, cap.binding_revision)
-                            if key not in ctx.extra.get("_bound_skills", ()) or not await p.validate_binding(cap, ctx):
+                with provider_call(ctx, p):
+                    for cap in await p.list(ctx):
+                        if isinstance(cap, SkillCapability):
+                            cap.validate_for(p.name)
+                            if cap.qualified_name != skill_ref:
                                 continue
-                        matches.append((p, cap.name))
+                            if cap.requires_retrieval:
+                                key = (p.name, cap.id, skill_ref, cap.binding_revision)
+                                if key not in ctx.extra.get("_bound_skills", ()) or not await p.validate_binding(cap, ctx):
+                                    continue
+                            matches.append((p, cap.name))
+            except PersistenceUnavailableError:
+                raise
             except Exception:
                 logger.exception("SkillExecutorCapabilityProvider: skill discovery failed for %s", p.name)
                 raise
@@ -229,6 +234,8 @@ class SkillExecutorCapabilityProvider(ToolCapabilityProvider):
         except AmbiguousSkillError as exc:
             yield CapabilityEvent(kind="error", payload={"code": "AMBIGUOUS_SKILL", "message": str(exc)})
             return
+        except PersistenceUnavailableError:
+            raise
         except Exception as exc:
             yield CapabilityEvent(kind="error", payload={"code": "SKILL_DISCOVERY_ERROR", "message": str(exc)})
             return
@@ -243,12 +250,15 @@ class SkillExecutorCapabilityProvider(ToolCapabilityProvider):
         filtered = {k: v for k, v in arguments.items() if k in valid_keys}
 
         try:
-            result: SkillResult = await fn(
-                **filtered,
-                skill_provider=provider,
-                skill_name=bare_skill_name,
-                ctx=ctx,
-            )
+            with provider_call(ctx, provider):
+                result: SkillResult = await fn(
+                    **filtered,
+                    skill_provider=provider,
+                    skill_name=bare_skill_name,
+                    ctx=ctx,
+                )
+        except PersistenceUnavailableError:
+            raise
         except Exception as exc:
             logger.exception("skill_executor: %s failed", tool_name)
             yield CapabilityEvent(kind="error",

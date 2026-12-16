@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.assembler.context import PromptContext
 from ctx_weft.core.assembler.prompts import runtime_prompt
 from ctx_weft.core.capabilities.control_tools import SWITCH_TASK_NAME
@@ -54,7 +55,7 @@ from ctx_weft.protocols import (
     ToolCall,
     load_records,
 )
-from ctx_weft.protocols.events import EventType
+from ctx_weft.protocols.events import EventType, PersistenceUnavailableError
 from ctx_weft.protocols.hitl import (
     HITL_FORM_WAIT,
     PREFACE_AFTER_INTERRUPT,
@@ -405,15 +406,12 @@ async def _run_llm_turn(
     """
     agent = state.agent
     model, llm_account = resolve_llm_identity(state)
-    # req_id: 与 llm_gateway.stream_llm_resilient 内部用同一个确定性公式独立算出——两边都在
-    # 「本次 LLM 调用的任何事件被发射之前」求值（此处在调用 stream_llm_resilient 之前；gateway
-    # 侧在其 while 重试循环、也就是第一次 emit 之前），故 state.sequence_counter 两处读到同一个
-    # 值，无需新增参数或跨函数传值即可对齐（详见 llm_gateway.stream_llm_resilient 文档字符串）。
-    req_id = llm_request_id(state)
 
     llm_request = await build_llm_request(
         ctx, state, inputs, appended_messages=appended_messages,
         baseline_msg_count=baseline_msg_count, turn=turn_num)
+    # Provider calls during compilation can advance the run sequence.
+    req_id = llm_request_id(state)
     # turn：LLM_REQUEST_STARTED / LLM_PROMPT_SENT 现由 gateway 发射，但 turn_num 是本函数的局部
     # 循环变量、state 上没有对应字段——经 metadata 这个既有的瞬态透传通道带给 gateway（同
     # PROMPT_EST_BASE_KEY/PROMPT_EST_SEG_KEY 的做法），不新增函数参数。
@@ -582,11 +580,14 @@ async def _account_tokens(state: LoopState, ctx: LoopContext, usage: LLMUsage) -
 
             # v2 P3a：len(视图谓词) 取代 count_recent（= 旧 USER_PROMPT+LLM_RESPONSE 口径，
             # 与 prepare._estimate_tokens 对齐）。
-            view = await load_records(ctx.memory, state.scope, MemoryScope.TASK, ctx.provider_ctx)
+            with provider_call(ctx.provider_ctx, ctx.memory):
+                view = await load_records(ctx.memory, state.scope, MemoryScope.TASK, ctx.provider_ctx)
             agent.loop_guard.context_message_count = sum(
                 1 for r in view
                 if r.kind is MemoryKind.CONVERSATION_TURN and r.role in ("user", "assistant")
             )
+        except PersistenceUnavailableError:
+            raise
         except Exception as exc:
             # best-effort 计数：失败不影响主流程，但记 debug 便于排查（不静默吞）。
             logger.debug("load_records count for loop_guard failed: %s", exc)
@@ -957,21 +958,22 @@ async def _commit_interrupted_partial(
     if not (text.strip() or (reasoning or "").strip()):
         return
     content = f"{text}\n\n{INTERRUPTED_MARK}" if text.strip() else INTERRUPTED_MARK
-    await ctx.memory.ingest(
-        MemoryEvent(
-            kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.TASK,
-            address=state.scope,
-            content=content,
-            timestamp=now_utc(),
-            role="assistant",
-            metadata={
-                "turn": turn_num,
-                "interrupted": True,
-                "reasoning": reasoning or None,
-            },
-        ),
-        ctx.provider_ctx,
-    )
+    with provider_call(ctx.provider_ctx, ctx.memory):
+        await ctx.memory.ingest(
+            MemoryEvent(
+                kind=MemoryKind.CONVERSATION_TURN, scope=MemoryScope.TASK,
+                address=state.scope,
+                content=content,
+                timestamp=now_utc(),
+                role="assistant",
+                metadata={
+                    "turn": turn_num,
+                    "interrupted": True,
+                    "reasoning": reasoning or None,
+                },
+            ),
+            ctx.provider_ctx,
+        )
 
 
 def _interrupt_edit_prefix(prev_request: str) -> str:

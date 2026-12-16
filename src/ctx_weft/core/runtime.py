@@ -5858,9 +5858,15 @@ class CtxWeftRuntime:
         try:
             await self._event_bus.emit(started)
             commit.start_confirmed = True
-            async for outcome in driver.run(state, loop_ctx):
-                if outcome.state_patch:
-                    state = state.apply_patch(outcome.state_patch)
+            run_state = state
+            try:
+                async for outcome in driver.run(run_state, loop_ctx):
+                    if outcome.state_patch:
+                        state = state.apply_patch(outcome.state_patch)
+            finally:
+                # Patches produce shallow copies. Keep the driver's actual
+                # sequence, including events emitted inside provider calls.
+                state.sequence_counter = run_state.sequence_counter
         except RoundDiscarded:
             # 这一轮在 LLM 开口之前被用户中止 → 当作没发生过（spec 2026-09-09）。
             #
