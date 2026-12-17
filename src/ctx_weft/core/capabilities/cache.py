@@ -60,7 +60,7 @@ class CapabilityCache:
     _global_by_name: dict[str, Capability] = field(default_factory=dict)
     _global_by_qualified: dict[str, Capability] = field(default_factory=dict)
     # per-task pin 区：运行期由 provider 经 CapabilityEvent(kind="pin") 加进来的能力
-    # （task_id → 能力列表，插入序即 LRU 序）。**独立于 _store 的第三个槽**，理由是生命周期
+    # （task_id → 按插入顺序排列的能力列表）。**独立于 _store 的第三个槽**，理由是生命周期
     # 不同：_store 按 agent 存、每个 run 重写重逐（put/evict），pin 按 task 存、要跨同一 task 的
     # 多次 run（retry）活着。混进 _store 就等于「每次 retry 丢光刚发现的工具」。
     _pinned: dict[str, list[Capability]] = field(default_factory=dict)
@@ -75,9 +75,8 @@ class CapabilityCache:
     # evict 之后才真正走到 gateway；那一刻若 _forbidden 已空，一个 pin 就能绕过模板禁用。
     # 代价只是常驻一份 id 集合，量级与 runtime 持有的 agent 记录同阶，不是新的一类泄漏。
     _forbidden: dict[str, set[str]] = field(default_factory=dict)
-    # 单个 task 的 pin 上限：越界按 LRU 挤掉最早的。工具面无限膨胀会把上下文吃光，
-    # 而「挤掉最早的」正对应「早先 pin 的那些已经用过了」。
-    max_pins: int = 8
+    # 默认不限制任务累计数量。单次发现的返回规模由 Provider 控制。
+    max_pins: int | None = None
 
     def register_global(self, capabilities: list[Capability]) -> None:
         """注册全局能力（控制工具）。幂等覆盖；不进 per-agent，故 evict 不逐出。
@@ -205,9 +204,8 @@ class CapabilityCache:
     def pin(self, agent_id: str, task_id: str, caps: list[Capability], *, atomic: bool = False) -> None:
         """运行期把能力加进当前 task 的可用面（provider 的 `pin` 事件经 gateway 落到这里）。
 
-        就地过 forbidden（模板禁用是硬边界，运行期绕不过去）；按 id 去重（重复 pin 同一个
-        工具是常态，不该占额度）；超过 max_pins 按 LRU 挤掉最早的——工具面无限膨胀会把
-        上下文吃光，而最早 pin 的那批通常已经用过了。
+        按 id 去重并遵守模板禁用。显式配置 max_pins 时，超限的原子组整批拒绝，
+        非原子批次按插入顺序移除最早的能力。
         """
         if not task_id or not caps:
             return
@@ -229,10 +227,11 @@ class CapabilityCache:
                 continue
             slot.append(cap)
             existing.add(cap.id)
-        if atomic and (len(slot) > self.max_pins or any(c.matches_policy(forbidden) for c in caps)):
+        excess = 0 if self.max_pins is None else max(0, len(slot) - self.max_pins)
+        if atomic and (excess or any(c.matches_policy(forbidden) for c in caps)):
             raise ValueError("Cannot pin the complete group")
-        if len(slot) > self.max_pins:
-            del slot[: len(slot) - self.max_pins]
+        if excess:
+            del slot[:excess]
         groups = set(self._pin_groups.get(task_id, ()))
         added = frozenset(c.id for c in caps if not c.matches_policy(forbidden))
         if atomic:
@@ -240,6 +239,8 @@ class CapabilityCache:
         else:
             groups.update(frozenset((cid,)) for cid in added)
         self._retain_complete(task_id, slot, groups)
+        logger.info("Capability pin accepted: task=%s batch=%d total=%d",
+                    task_id, len(caps), len(self._pinned[task_id]))
 
     def _retain_complete(self, task_id, slot, groups):
         ids = {cap.id for cap in slot}
@@ -292,15 +293,8 @@ class CapabilityCache:
     def clear_pins(self, task_id: str) -> None:
         """清掉该 task 的 pin。幂等（重复清、清不存在的 task 都安全）。
 
-        唯一出口是 task 落终态的 `on_task_finished`。**ActStep 的 context_limit 退出曾是
-        第二个出口，已移除**：`_pinned` 按 task_id 分区，新 task 天然看不到旧 task 的 pin，
-        所以「上下文爆了要清掉多占的工具描述」这个理由站不住——真正的膨胀上界由 `pin()` 的
-        max_pins LRU 提供（最多 8 条）。而在 act 中途清掉它，等于让 agent 压缩续跑后从零重新
-        发现工具，正是 `evict` 的注释明确拒绝在 run 边界做的那件事（续跑连 run 边界都不跨）。
-
-        **已知边界：不是严格「每个 task 必清」。** 出口挂在正常路径上，绕开它的异常终止路径
-        （如 cancel_all 清掉从未 start 过的排队任务）会留下残余。残余上限是单 task 的
-        max_pins 条，且随 CapabilityCache 本身（per-session）一起回收，故按已知边界接受。
+        正常路径由 on_task_finished 调用。压缩续跑和重试保留同一任务的 pin。
+        绕开终态回调的异常路径可能留下残余，随会话缓存分区一起回收。
         """
         self._pinned.pop(task_id, None)
         self._pin_groups.pop(task_id, None)

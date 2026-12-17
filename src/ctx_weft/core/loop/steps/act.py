@@ -231,10 +231,7 @@ class ActStep(Step):
 
             # 8) 越过上下文停机线：工具结果已全部落定、配对完整 → 结束本段。
             #    去向由 `_can_recover_context` 决定（回 prepare 压缩续跑 / 退回 observe），
-            #    见下方路由。**不清 pin**：`_pinned` 按 task_id 分区（新 task 看不到旧 pin）、
-            #    有 max_pins 的 LRU 上界、且 task 落终态时由 `on_task_finished` 清——在这里
-            #    清等于让 agent 续跑后从零重新发现工具，正是 `CapabilityCache.evict` 的注释
-            #    明确拒绝在 run 边界做的那件事，而续跑连 run 边界都不跨。
+            #    见下方路由。同一任务压缩续跑仍需要已发现的工具，pin 留到 on_task_finished 清理。
             if context_limit_hit:
                 exit_reason = "context_limit"
                 logger.warning(

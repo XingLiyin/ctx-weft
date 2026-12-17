@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from ctx_weft.core.assembler.sources.capability import build_llm_tools
 from ctx_weft.core.capabilities.cache import CapabilityCache
 from ctx_weft.protocols.capability import CapabilityEvent, SkillCapability, ToolCapability
@@ -90,6 +92,28 @@ def test_clear_pins_drops_them_and_is_idempotent() -> None:
     assert cache.available("agt_1", "tsk_1") == []
     cache.clear_pins("tsk_1")        # 重复清幂等
     cache.clear_pins("tsk_never")    # 不存在的 task 也幂等
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_default_pins_accumulate_across_overlapping_batches(atomic: bool) -> None:
+    cache = CapabilityCache()
+    tools = [_tool(f"mcp:p:t{i}") for i in range(15)]
+    cache.pin("a", "task", tools[:8], atomic=atomic)
+    cache.pin("a", "task", tools[7:], atomic=atomic)
+    assert cache.available("a", "task") == tools
+    assert cache.available("a", "other") == []
+    cache.clear_pins("task")
+    assert cache.available("a", "task") == []
+
+
+def test_unlimited_pins_still_reject_forbidden_atomic_group() -> None:
+    cache = CapabilityCache()
+    cache.put("a", [], forbidden_ids={"mcp:p:denied"})
+    first = _tool("mcp:p:first")
+    cache.pin("a", "task", [first], atomic=True)
+    with pytest.raises(ValueError, match="Cannot pin the complete group"):
+        cache.pin("a", "task", [_tool("mcp:p:ok"), _tool("mcp:p:denied")], atomic=True)
+    assert cache.available("a", "task") == [first]
 
 
 def test_pin_lru_evicts_oldest_and_count_does_not_grow() -> None:
