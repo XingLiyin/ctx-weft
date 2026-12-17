@@ -38,7 +38,7 @@ def capability_ref(capability: Capability) -> dict[str, str]:
 
 
 async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
-    """Resolve fixed references through list(), never repeat relevance retrieval."""
+    """Resolve fixed references through get(), never repeat relevance retrieval."""
     provider_names = list(dict.fromkeys(ref["provider"] for ref in refs))
 
     async def listed(name):
@@ -48,9 +48,9 @@ async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
         try:
             if getattr(provider, "name", name) != name:
                 raise ValueError(f"Provider registration mismatch for {name!r}")
+            wanted = dict.fromkeys(ref["id"] for ref in refs if ref["provider"] == name)
             with provider_call(deps.provider_ctx, provider):
-                caps = await provider.list(deps.provider_ctx)
-            wanted = {ref["id"] for ref in refs if ref["provider"] == name}
+                caps = await provider.get(list(wanted), deps.provider_ctx)
             found = {}
             for cap in caps:
                 if cap.id in wanted:
@@ -62,7 +62,7 @@ async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
         except PersistenceUnavailableError:
             raise
         except Exception as exc:
-            return {}, f"provider.list() failed: {exc}"
+            return {}, f"provider.get() failed: {exc}"
 
     cache = getattr(deps, "capability_cache", None)
     ctx = deps.provider_ctx
@@ -87,7 +87,7 @@ async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
         if cap is not None:
             resolved[key] = cap
             continue
-        error = error or "Capability was not returned by provider.list()"
+        error = error or "Capability was not returned by provider.get()"
         logger.warning("capability unavailable: provider=%s capability_id=%s: %s", name, cid, error)
         errors.append({"provider": name, "id": cid, "error": error})
     return resolved, errors

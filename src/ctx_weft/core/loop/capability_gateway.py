@@ -567,18 +567,6 @@ class CapabilityGateway:
                 is_dispatch, is_silent, tool_call_id,
             )
 
-        if cap.requires_retrieval:
-            owner = self._provider_index.get(cap.provider)
-            valid = False
-            if owner is not None:
-                with provider_call(ctx.provider_ctx, owner):
-                    valid = await owner.validate_binding(cap, ctx.provider_ctx)
-            if not valid:
-                return await self._error_and_record(
-                    state, ctx, tool_name, invocation_id, runtime_prompt('unknown_tool', tool=tool_name),
-                    is_dispatch, is_silent, tool_call_id,
-                )
-
         if facts is not None and facts.invoked and not facts.finished and not unstarted:
             if normalize_recovery_policy(
                     getattr(cap, "recovery_policy", None)) is RecoveryPolicy.IDEMPOTENT \

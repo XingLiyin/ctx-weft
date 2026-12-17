@@ -37,7 +37,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, overload, runtime_checkable
 
 from ctx_weft.protocols.context import ProviderContext
 from ctx_weft.protocols.events import _snapshot_metadata
@@ -112,7 +112,7 @@ class RecoveryPolicy(StrEnum):
 def normalize_recovery_policy(value: object) -> RecoveryPolicy:
     """把声明值归一为 RecoveryPolicy；无法识别则抛 ValueError。
 
-    **不静默兜底**：拼错的取值必须响亮失败，由 resolver 在启动期一次性拦下——静默降级
+    **不静默兜底**：拼错的取值必须响亮失败，在校验能力绑定时拦下——静默降级
     成保守值会让「我标了 idempotent 为什么崩溃后还在等人」变成一个读源码才能查的问题。
     ``None`` / 缺省 → REVIEWED（Provider 没表态时按需审核处理）。
     """
@@ -141,8 +141,6 @@ class Capability:
     provider: str = field(kw_only=True)
     qualified_name: str = field(default="", kw_only=True)
     binding_revision: str = field(default="", kw_only=True)
-    # This capability must be admitted by retrieve(), even for a required ref.
-    requires_retrieval: bool = field(default=False, kw_only=True)
     # Only for matching existing template policy. Never use aliases to dispatch.
     template_aliases: tuple[str, ...] = field(default=(), kw_only=True)
 
@@ -188,6 +186,13 @@ class ToolCapability(Capability):
     # **这里是恢复策略的唯一存放点**：gateway 恢复时读的就是这份活声明。刻意不在账本行
     # 上冗余一份——工具下线或改判之后，账本里那份写死的旧值会让恢复按过期策略走。
     recovery_policy: RecoveryPolicy = RecoveryPolicy.REVIEWED
+
+    def validate_for(self, provider: str) -> None:
+        super().validate_for(provider)
+        try:
+            normalize_recovery_policy(self.recovery_policy)
+        except ValueError as exc:
+            raise ValueError(f"capability {self.id!r} from provider {provider!r}: {exc}") from exc
 
 
 @dataclass
@@ -274,7 +279,7 @@ class CapabilityProviderInfo:
 # ── Provider 基类 + 三个子类 ───────────────────────────────────────────────────
 
 class CapabilityProvider(ABC):
-    """list/retrieve 返回的每项能力都应携带 provider 和 qualified_name。
+    """list/get/retrieve 返回的每项能力都应携带 provider 和 qualified_name。
 
     默认模型名称在 Capability 构造时生成。自定义命名时由 Provider 在返回前
     将 self.qualify(capability) 的结果写入 qualified_name。
@@ -287,16 +292,41 @@ class CapabilityProvider(ABC):
     # 按上下文路由的 provider 应在 describe 中返回对应作用域的描述。
     description: str = ""
 
-    async def validate_binding(self, capability: Capability, ctx: ProviderContext) -> bool:
-        """Recheck a gated capability before use. Providers opt in with requires_retrieval."""
-        return False
-
     def qualify(self, capability: Capability) -> str:
         """Return a deterministic model-facing name for this capability."""
         return qualify(capability.id)
 
     @abstractmethod
     async def list(self, ctx: ProviderContext) -> list[Capability]: ...
+
+    @overload
+    async def get(self, index: str, ctx: ProviderContext) -> Capability | None: ...
+
+    @overload
+    async def get(self, index: list[str], ctx: ProviderContext) -> list[Capability]: ...
+
+    async def get(self, index: str | list[str], ctx: ProviderContext) -> Capability | list[Capability] | None:
+        """Resolve visible IDs or template aliases. Dispatch must check the canonical ID.
+
+        A single ambiguous key raises. A batch returns all matches in request order,
+        omitting missing keys and repeated hits on the same entry. Large providers
+        can use their own scoped index instead of scanning the listing.
+        """
+        if not index:
+            return None if isinstance(index, str) else []
+        keys = [index] if isinstance(index, str) else index
+        matches = {key: [] for key in keys}
+        for cap in await self.list(ctx):
+            for key in dict.fromkeys((cap.id, *cap.template_aliases)):
+                if key in matches:
+                    matches[key].append(cap)
+        if isinstance(index, str):
+            rows = matches[index]
+            if len(rows) > 1:
+                raise ValueError(f"Ambiguous capability {index!r}")
+            return rows[0] if rows else None
+        unique = {id(c): c for rows in matches.values() for c in rows}
+        return list(unique.values())
 
     async def retrieve(self, ctx: ProviderContext) -> list[Capability]:
         """根据当前上下文返回可能需要的 capability 子集。

@@ -32,7 +32,7 @@ async def test_direct_tool_list_and_retrieve_are_bound_and_isolated(factory):
     for cap in caps:
         assert cap.provider == provider.name
         assert cap.qualified_name == provider.qualify(cap) == qualify(cap.id)
-        assert not cap.requires_retrieval
+        assert cap.kind == "tool"
         cap.validate_for(provider.name)
     caps[0].qualified_name = "changed"
     assert (await factory().list(ctx))[0].qualified_name != "changed"

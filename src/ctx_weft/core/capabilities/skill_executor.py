@@ -173,16 +173,21 @@ class SkillExecutorCapabilityProvider(ToolCapabilityProvider):
             if not isinstance(p, SkillCapabilityProvider):
                 continue
             try:
+                bound = ctx.extra.get("_bound_skills")
+                if bound is not None:
+                    ids = [cid for owner, cid, name, _ in bound if owner == p.name and name == skill_ref]
+                    if not ids:
+                        continue
                 with provider_call(ctx, p):
-                    for cap in await p.list(ctx):
+                    # Standalone SDK invocations may only supply a qualified name.
+                    caps = await p.get(ids, ctx) if bound is not None else await p.list(ctx)
+                    for cap in caps:
                         if isinstance(cap, SkillCapability):
                             cap.validate_for(p.name)
                             if cap.qualified_name != skill_ref:
                                 continue
-                            if cap.requires_retrieval:
-                                key = (p.name, cap.id, skill_ref, cap.binding_revision)
-                                if key not in ctx.extra.get("_bound_skills", ()) or not await p.validate_binding(cap, ctx):
-                                    continue
+                            if bound is not None and (p.name, cap.id, skill_ref, cap.binding_revision) not in bound:
+                                continue
                             matches.append((p, cap.name))
             except PersistenceUnavailableError:
                 raise

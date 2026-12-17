@@ -1,6 +1,7 @@
 """Stable ids can be unrelated to the provider and the model-facing name."""
 from dataclasses import replace
 from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -72,13 +73,15 @@ async def test_pin_uses_live_owner_and_rejects_replacement():
     gw = CapabilityGateway(capability_cache=cache, capability_providers=[p],
                            memory=mem, event_bus=ctx.event_bus)
     proposed = replace(p.raw, provider=p.name, description="untrusted")
-    pin, = await gw._validate_pins([proposed], ctx.provider_ctx)
+    pin, = await gw._validate_pins([proposed], ctx.provider_ctx, atomic=False)
     assert pin is p.raw and p.calls == 1
     assert pin.description == "live" and pin.provider == p.name
     for invalid in (replace(proposed, provider="kb"), replace(proposed, binding_revision="v0"),
                     replace(proposed, qualified_name="wrong"), replace(proposed, id="missing")):
         with pytest.raises(ValueError):
-            await gw._validate_pins([proposed, invalid], ctx.provider_ctx)
+            await gw._validate_pins([proposed, invalid], ctx.provider_ctx, atomic=True)
+        accepted = await gw._validate_pins([invalid, proposed], ctx.provider_ctx, atomic=False)
+        assert accepted == [p.raw]
     with pytest.raises(DuplicateCapabilityName):
         cache.pin(state.agent.id, state.task.id, [pin, replace(pin, id="other")])
     assert not cache.available(state.agent.id, state.task.id)
@@ -129,22 +132,79 @@ async def test_changed_binding_prevents_reconcile_even_when_idempotent():
     assert tool.executions == 0
 
 
-async def test_required_ref_cannot_bypass_gated_retrieval():
+async def test_get_single_batch_missing_and_ambiguous_alias():
     p = Routed()
-    p.raw = replace(p.raw, requires_retrieval=True)
+    _, _, ctx = _state_ctx()
+    first = replace(p.raw, template_aliases=("legacy",))
+    second = replace(first, id="other", qualified_name="finance__other")
+    p.list = AsyncMock(return_value=[first, second])
+    assert await p.get([], ctx.provider_ctx) == []
+    p.list.assert_not_called()
+    assert await p.get(["other", "absent", first.id, "other"], ctx.provider_ctx) == [second, first]
+    p.list.assert_awaited_once()
+    assert await p.get(first.id, ctx.provider_ctx) is first
+    assert await p.get("absent", ctx.provider_ctx) is None
+    with pytest.raises(ValueError, match="Ambiguous"):
+        await p.get("legacy", ctx.provider_ctx)
+    template = NS(id="t", capability_refs=[NS(mode="required", capability_id="legacy")])
+    with pytest.raises(ValueError, match="Ambiguous required"):
+        await CapabilityResolver().resolve(template, ctx, [p], ctx.provider_ctx)
+
+
+async def test_required_and_compile_use_batched_get_without_listing():
+    p = Routed()
+    _, state, ctx = _state_ctx()
+    first = replace(p.raw, template_aliases=("legacy",))
+    second = replace(first, id="other", qualified_name="finance__other", template_aliases=())
+    p.get = AsyncMock(return_value=[first, second])
+    p.list = AsyncMock(side_effect=AssertionError("unexpected inventory read"))
+    p.retrieve = AsyncMock(return_value=[])
+    template = NS(id="t", capability_refs=[NS(mode="required", capability_id=key)
+                                         for key in ["other", "legacy", "other"]])
+    bound = await CapabilityResolver().resolve(template, state.task, [p], ctx.provider_ctx)
+    assert bound == [second, first]
+    p.get.assert_awaited_once_with(["other", "legacy"], ctx.provider_ctx)
+    deps = NS(capability_provider_index={p.name: p}, provider_ctx=ctx.provider_ctx)
+    resolved, errors = await resolve_capabilities([capability_ref(c) for c in bound], deps)
+    assert not errors and len(resolved) == 2
+    p.get.assert_awaited_with([second.id, first.id], ctx.provider_ctx)
+    p.list.assert_not_called()
+    first.recovery_policy = "typo"
+    with pytest.raises(ValueError, match="unknown recovery_policy"):
+        await CapabilityResolver().resolve(template, state.task, [p], ctx.provider_ctx)
+
+
+async def test_required_uses_listing_and_execution_does_not_repeat_retrieval():
+    p = Routed()
     memory, state, ctx = _state_ctx()
     template = NS(id="t", capability_refs=[NS(mode="required", capability_id=p.raw.id)])
     resolver = CapabilityResolver()
+    p.retrieve = AsyncMock(return_value=[])
     bound, = await resolver.resolve(template, state.task, [p], ctx.provider_ctx)
-    async def denied(ctx):
-        return []
-    p.retrieve = denied
-    assert not await resolver.resolve(template, state.task, [p], ctx.provider_ctx)
+    assert bound is p.raw
+    p.retrieve.assert_awaited_once()
     cache = CapabilityCache()
     cache.put(state.agent.id, [bound])
     gw = CapabilityGateway(capability_cache=cache, capability_providers=[p], memory=memory, event_bus=ctx.event_bus)
     result = await gw.invoke(bound.qualified_name, {}, state, ctx)
+    assert not result.is_error and p.invoked_with is bound
+    p.retrieve.assert_awaited_once()
+
+    # Without a required ref the empty retrieval yields no executable tool.
+    template.capability_refs = []
+    refreshed = await resolver.resolve(template, state.task, [p], ctx.provider_ctx)
+    assert not refreshed
+    cache.put(state.agent.id, refreshed)
+    p.invoked_with = None
+    result = await gw.invoke(bound.qualified_name, {}, state, ctx)
     assert result.is_error and not p.invoked_with
+
+    # Forbidden aliases still exclude a tool selected through both paths.
+    p.raw = replace(p.raw, template_aliases=("old-id",))
+    template.capability_refs = [NS(mode="required", capability_id=p.raw.id),
+                                NS(mode="forbidden", capability_id="old-id")]
+    p.retrieve.return_value = [p.raw]
+    assert not await resolver.resolve(template, state.task, [p], ctx.provider_ctx)
 
 
 def test_atomic_pin_does_not_evict_partial_groups():

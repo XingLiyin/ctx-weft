@@ -9,9 +9,10 @@ from types import SimpleNamespace
 
 from ctx_weft.core.assembler.builder import PromptBuilder, compile_history
 from ctx_weft.core.assembler.context import PromptContext
+from ctx_weft.protocols.capability import CapabilityProvider
 
 
-class ListedCapabilities:
+class ListedCapabilities(CapabilityProvider):
     def __init__(self, capabilities, *, description="", definitions=None):
         self.capabilities = capabilities
         self.description = description

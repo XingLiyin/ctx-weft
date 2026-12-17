@@ -258,6 +258,9 @@ class CapabilityCache:
             forbidden = self._forbidden.get(agent_id, set())
         by_name = {c.qualified_name: c.id for c in selected}
         by_id = {c.id: c for c in selected}
+        requests = {}
+        for old in slot:
+            requests.setdefault(old.provider, []).append(old.id)
         listings = {}
         valid = []
         for old in slot:
@@ -265,19 +268,22 @@ class CapabilityCache:
                 owner = owners.get(old.provider)
                 try:
                     if owner is None:
-                        listings[old.provider] = ()
+                        listings[old.provider] = {}
                     else:
                         with provider_call(ctx, owner):
-                            listings[old.provider] = await owner.list(ctx)
+                            rows = await owner.get(requests[old.provider], ctx)
+                        indexed = {}
+                        for row in rows:
+                            indexed[row.id] = row if row.id not in indexed else None
+                        listings[old.provider] = indexed
                 except PersistenceUnavailableError:
                     raise
                 except Exception:
                     logger.warning("Cannot revalidate pins from %s", old.provider, exc_info=True)
-                    listings[old.provider] = ()
-            rows = [c for c in listings[old.provider] if c.id == old.id]
-            if len(rows) != 1:
+                    listings[old.provider] = {}
+            cap = listings[old.provider].get(old.id)
+            if cap is None:
                 continue
-            cap = rows[0]
             cap.validate_for(old.provider)
             def identity(c):
                 return c.provider, c.kind, c.qualified_name, c.binding_revision

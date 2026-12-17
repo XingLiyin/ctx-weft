@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from unittest.mock import AsyncMock
+
 from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.core.capabilities.skill_executor import (
     SkillExecutorCapabilityProvider,
@@ -50,6 +53,20 @@ class _Registry:
 
     def get_capability_providers(self):
         return list(self._p)
+
+
+async def test_skill_executor_requires_a_matching_gateway_binding():
+    provider = _FakeSkillProvider()
+    executor = SkillExecutorCapabilityProvider(_Registry([provider]))
+    ctx = ProviderContext(session_id="s1", tenant_id="default", skill_name="local_skill__pdf")
+    cap, = await provider.list(ctx)
+    provider.list = AsyncMock(return_value=[replace(cap, binding_revision="v1")])
+    ctx.extra["_bound_skills"] = set()
+    assert await executor._resolve_skill(ctx.skill_name, ctx) is None
+    ctx.extra["_bound_skills"] = {(provider.name, cap.id, cap.qualified_name, "old")}
+    assert await executor._resolve_skill(ctx.skill_name, ctx) is None
+    ctx.extra["_bound_skills"] = {(provider.name, cap.id, cap.qualified_name, "v1")}
+    assert await executor._resolve_skill(ctx.skill_name, ctx) == (provider, "pdf")
 
 
 async def test_dispatch_routes_by_qualified_and_passes_bare_name() -> None:
