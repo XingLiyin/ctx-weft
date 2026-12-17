@@ -40,7 +40,7 @@ from ctx_weft.core.utils.clock import now_utc
 from ctx_weft.core.utils.ids import generate_id, is_internal_call_id
 from ctx_weft.protocols.capability import (
     AuthorizationDecision, Authorizer, CapabilityProvider,
-    RecoveryPolicy, RerunAuthorizer, ToolCapabilityProvider,
+    RecoveryPolicy, RerunAuthorizer, ToolCapability, ToolCapabilityProvider,
     RerunContext, normalize_recovery_policy, qualify,
 )
 from ctx_weft.protocols.content import ContentPart, TextPart
@@ -473,7 +473,7 @@ class CapabilityGateway:
             await self._cache.revalidate_pins(
                 state.agent.id, state.task.id, ctx.provider_ctx, owners=self._resolved.by_name)
         cap = self._cache.get_by_qualified_name(state.agent.id, tool_name, state.task.id)
-        if (cap is None or cap.kind != "tool" or
+        if (not isinstance(cap, ToolCapability) or cap.kind != "tool" or
                 (self._resolved is not None and
                  (self._resolved.tool_owners.get(cap.id, cap.provider) != cap.provider
                   or cap.id in self._resolved.by_name))):
@@ -745,7 +745,6 @@ class CapabilityGateway:
         provider_ctx = ctx.provider_ctx.derive(
             invocation_id=invocation_id,
             extra={**ctx.provider_ctx.extra, "tool_call_id": tool_call_id},
-            binding_revision=cap.binding_revision,
         )
 
         if cap.provider == "skill_executor":
@@ -764,7 +763,7 @@ class CapabilityGateway:
         self._unstarted_tools.pop(pending_key, None)
         try:
             streamed = await self._stream_tool(
-                provider, cap.id, effective_args, provider_ctx, state, invocation_id,
+                provider, cap, effective_args, provider_ctx, state, invocation_id,
             )
         except PersistenceUnavailableError:
             # Even an idempotent provider must not be repeated merely because
@@ -982,7 +981,7 @@ class CapabilityGateway:
             )
 
     async def _stream_tool(
-        self, provider, cap_id, execution_args, provider_ctx, state, invocation_id,
+        self, provider, capability: ToolCapability, execution_args, provider_ctx, state, invocation_id,
     ) -> "_ToolStream":
         """流式执行 provider.invoke，聚合 result/metadata/error（含 needs_human 让出的 ask）。
 
@@ -993,7 +992,7 @@ class CapabilityGateway:
         `resume` 复用同一对 helper——不重复写这段循环（spec §2 的编排约束）。
         """
         return await self._stream_events_safe(
-            provider.invoke(cap_id, execution_args, provider_ctx), provider,
+            provider.invoke(capability, execution_args, provider_ctx), provider,
             provider_ctx, state, invocation_id)
 
     async def _stream_events_safe(

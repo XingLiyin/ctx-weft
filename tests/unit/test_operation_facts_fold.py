@@ -69,7 +69,7 @@ class _Tool(ToolCapabilityProvider):
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name)
     async def cancel(self, i, ctx): return None
 
-    def invoke(self, cid, args, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, args, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _r():
             self.calls += 1
             if self._hang:

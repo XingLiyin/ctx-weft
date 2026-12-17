@@ -66,7 +66,7 @@ class _RecordingTool(ToolCapabilityProvider):
     async def describe(self, ctx) -> CapabilityProviderInfo:
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, cid, args, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, args, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._run(args)
 
     async def _run(self, args) -> AsyncIterator[CapabilityEvent]:

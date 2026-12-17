@@ -58,7 +58,7 @@ async def test_automatic_recovery_preserves_call_stack_and_executes_tool_once(ki
     notifications = []
     full_content = "complete-result-" * 1000
 
-    def invoke(cid, args, pctx):
+    def invoke(capability, args, pctx):
         async def run():
             tool.calls += 1
             yield CapabilityEvent(kind="result", payload={"content": full_content})
@@ -144,7 +144,7 @@ async def test_running_session_auto_recovers_and_finishes_without_reexecuting_to
         config=RuntimeConfig(storage_commit_max_attempts=1, storage_recovery_base_delay_sec=0.001))
     tool = _Tool()
 
-    def invoke(cid, args, pctx):
+    def invoke(capability, args, pctx):
         async def run():
             tool.calls += 1
             yield CapabilityEvent(kind="progress", payload={"message": "working"})
@@ -267,7 +267,7 @@ async def test_exhausted_recovery_distinguishes_never_started_from_interrupted_i
     original = store.append_batch
     down = True
 
-    def invoke(cid, args, pctx):
+    def invoke(capability, args, pctx):
         async def run():
             tool.calls += 1
             yield CapabilityEvent(kind="progress", payload={"message": "started"})

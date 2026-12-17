@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.providers.events import InProcessEventBus
 from ctx_weft.core.loop.capability_gateway import CapabilityGateway
 from ctx_weft.core.loop.driver import LoopContext, LoopState
@@ -461,7 +462,7 @@ async def test_unknown_media_capability_is_an_error_not_a_crash() -> None:
     registry = ProviderRegistry()
     registry.register_memory(InMemoryMemoryProvider())
     provider = MediaCapabilityProvider(registry)
-    events = [ev async for ev in provider.invoke("media:nope", {}, _pctx())]
+    events = [ev async for ev in provider.invoke(ToolCapability(provider="media", id="media:nope", name="nope"), {}, _pctx())]
     assert [ev.kind for ev in events] == ["error"]
 
 

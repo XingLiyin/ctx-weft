@@ -31,6 +31,7 @@ from ctx_weft.protocols.capability import (
     CapabilityEvent,
     CapabilityProviderInfo,
     SessionScopedCapabilityProvider,
+    ToolCapability,
     ToolCapabilityProvider,
 )
 from ctx_weft.protocols.context import ProviderContext
@@ -672,7 +673,7 @@ class FilesystemToolsProvider(ToolCapabilityProvider, SpillSink,
 
     def invoke(
         self,
-        capability_id: str,
+        capability: ToolCapability,
         arguments: dict[str, Any],
         ctx: ProviderContext,
     ) -> AsyncIterator[CapabilityEvent]:
@@ -700,7 +701,7 @@ class FilesystemToolsProvider(ToolCapabilityProvider, SpillSink,
         extra["glob_max_results"] = self._cfg.glob_max_results
         extra["grep_max_results"] = self._cfg.grep_max_results
         ctx = dataclasses.replace(ctx, extra=extra)
-        return self._dispatch(capability_id, arguments, ctx)
+        return self._dispatch(capability.id, arguments, ctx)
 
     async def _dispatch(
         self,

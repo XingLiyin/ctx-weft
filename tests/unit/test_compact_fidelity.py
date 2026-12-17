@@ -15,6 +15,7 @@ from tests.model_testkit import model_snapshot
 
 from types import SimpleNamespace
 
+from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.core.loop.steps import compact as summary_mod
 
 import pytest
@@ -310,7 +311,7 @@ async def test_evidence_reference_readback_roundtrip(monkeypatch):
     assert "inv_evidence_1" in digest.sections.get("Evidence", "")
     out = ""
     async for ev in reader.invoke(
-            "results:read_tool_output",
+            ToolCapability(provider="results", id="results:read_tool_output", name="read_tool_output"),
             {"invocation_id": "inv_evidence_1", "tail": 30}, ctx.provider_ctx):
         out = ev.payload.get("content", out)
     assert "TAIL_EVIDENCE_9876543210" in out

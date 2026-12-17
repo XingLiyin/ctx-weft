@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.protocols.capability import CapabilityEvent
 from ctx_weft.protocols.context import ProviderContext
 from ctx_weft.providers._script_runner import RunResult
@@ -131,7 +132,7 @@ async def test_real_resource_command_pipeline_and_workspace(tmp_path, via_runner
     fs.register_session("s1", str(workspace))
 
     def runner(command, ctx):
-        return fs.invoke("fs:shell", {"command": command}, ctx)
+        return fs.invoke(ToolCapability(provider="fs", id="fs:shell", name="shell"), {"command": command}, ctx)
 
     skill_script = r'%SKILL_DIR%\scripts\read.py' if os.name == "nt" else "$SKILL_DIR/scripts/read.py"
     command = (

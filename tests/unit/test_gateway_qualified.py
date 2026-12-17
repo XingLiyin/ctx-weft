@@ -29,7 +29,7 @@ class _Echo(ToolCapabilityProvider):
     name = "mcp:a"
 
     def __init__(self) -> None:
-        self.invoked_with: str | None = None
+        self.invoked_with: ToolCapability | None = None
 
     def _cap(self) -> ToolCapability:
         return ToolCapability(provider="mcp:a", id="mcp:a:search", name="search", description="s")
@@ -38,9 +38,10 @@ class _Echo(ToolCapabilityProvider):
     async def retrieve(self, ctx): return [self._cap()]
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
-            self.invoked_with = capability_id
+            self.invoked_with = capability
+            self.invocation_context = ctx
             yield CapabilityEvent(kind="result", payload={"content": "ok"})
         return _run()
 
@@ -77,7 +78,7 @@ async def test_resolves_qualified_and_dispatches_by_cap_id() -> None:
     mem, state, ctx = _state_ctx()
     res = await _gw(p, mem).invoke("mcp__a__search", {"q": "x"}, state, ctx)
     assert res.is_error is False
-    assert p.invoked_with == "mcp:a:search"  # execution dispatched by cap.id
+    assert p.invoked_with.id == "mcp:a:search"  # execution dispatched by cap.id
 
 
 async def test_bare_name_does_not_resolve() -> None:

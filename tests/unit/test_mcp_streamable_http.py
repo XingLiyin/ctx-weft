@@ -101,7 +101,7 @@ async def test_invoke_calls_tool_and_parses_text() -> None:
     p = _InMemoryMCPProvider(_build_server())
     try:
         assert await p.start() is True
-        events = [e async for e in p.invoke("mcp:demo:search", {"query": "cats"}, _ctx())]
+        events = [e async for e in p.invoke(ToolCapability(provider="mcp:demo", id="mcp:demo:search", name="search"), {"query": "cats"}, _ctx())]
         results = [e for e in events if e.kind == "result"]
         assert results and "results for cats" in results[0].payload["content"]
         assert results[0].payload["metadata"]["is_error"] is False
@@ -122,7 +122,7 @@ async def test_invoke_unknown_tool_flags_is_error() -> None:
     p = _InMemoryMCPProvider(_build_server())
     try:
         assert await p.start() is True
-        events = [e async for e in p.invoke("mcp:demo:nope", {}, _ctx())]
+        events = [e async for e in p.invoke(ToolCapability(provider="mcp:demo", id="mcp:demo:nope", name="nope"), {}, _ctx())]
         results = [e for e in events if e.kind == "result"]
         assert results and results[0].payload["metadata"]["is_error"] is True
     finally:
@@ -170,7 +170,7 @@ async def test_list_degrades_without_blocking_and_opens_circuit() -> None:
 async def test_invoke_reports_not_connected_when_unavailable() -> None:
     p = _FailingMCPProvider(reconnect_base_delay_sec=60.0)
     try:
-        events = [e async for e in p.invoke("mcp:bad:whatever", {}, _ctx())]
+        events = [e async for e in p.invoke(ToolCapability(provider="mcp:bad", id="mcp:bad:whatever", name="whatever"), {}, _ctx())]
         assert any(e.kind == "error" and e.payload.get("code") == "NOT_CONNECTED" for e in events)
     finally:
         await p.close()
@@ -223,7 +223,7 @@ async def test_list_changed_notification_refreshes_tools_end_to_end() -> None:
         assert "brand_new" not in {c.name for c in caps1}
 
         # calling add_more makes the server register a tool + emit tools/list_changed
-        [e async for e in p.invoke("mcp:demo:add_more", {}, _ctx())]
+        [e async for e in p.invoke(ToolCapability(provider="mcp:demo", id="mcp:demo:add_more", name="add_more"), {}, _ctx())]
 
         # let the client receive loop process the notification
         for _ in range(50):

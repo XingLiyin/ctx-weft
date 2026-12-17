@@ -55,7 +55,7 @@ class _Big(ToolCapabilityProvider):
     async def retrieve(self, ctx): return [self._cap()]
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
             yield CapabilityEvent(kind="result", payload={"content": "x" * 20_000})
         return _run()

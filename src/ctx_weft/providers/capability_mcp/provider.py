@@ -346,8 +346,8 @@ class MCPCapabilityProvider(ToolCapabilityProvider):
                 break
         return tools
 
-    def invoke(self, capability_id: str, arguments: dict[str, Any], ctx: ProviderContext) -> AsyncIterator[CapabilityEvent]:
-        return self._invoke_impl(capability_id, arguments)
+    def invoke(self, capability: ToolCapability, arguments: dict[str, Any], ctx: ProviderContext) -> AsyncIterator[CapabilityEvent]:
+        return self._invoke_impl(capability.id, arguments)
 
     async def _invoke_impl(self, capability_id: str, arguments: dict[str, Any]) -> AsyncIterator[CapabilityEvent]:
         prefix = self.name + ":"

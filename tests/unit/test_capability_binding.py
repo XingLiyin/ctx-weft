@@ -52,7 +52,9 @@ async def test_stable_id_routing_and_authorization(required):
                            memory=memory, event_bus=ctx.event_bus)
     res = await gw.invoke("finance__lookup", {}, state, ctx)
     assert p.calls == 1
-    assert not res.is_error and p.invoked_with == p.raw.id
+    assert not res.is_error and p.invoked_with is bound
+    assert p.invoked_with.binding_revision == "v1"
+    assert not hasattr(p.invocation_context, "binding_revision")
     assert cache.get_by_qualified_name(state.agent.id, "mcp__stable-id__lookup") is None
     specific, owner, wrong = object(), object(), object()
     for mapping, lookup in ((gw._provider_authorizers, gw._get_authorizer),

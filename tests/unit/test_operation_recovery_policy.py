@@ -62,7 +62,7 @@ class _EffectTool(ToolCapabilityProvider):
     async def retrieve(self, ctx): return [self._cap()]
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name)
 
-    def invoke(self, cid, args, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, args, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _r():
             self.executions += 1
             yield CapabilityEvent(kind="result", payload={"content": f"eff{self.executions}"})

@@ -60,8 +60,8 @@ class _AsksThenResumes(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
-        return self._invoke(capability_id, arguments, ctx)
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+        return self._invoke(capability.id, arguments, ctx)
 
     async def _invoke(self, capability_id, arguments, ctx):
         self.computed += 1
@@ -97,8 +97,8 @@ class _AsksAsResult(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
-        return self._invoke(capability_id, arguments, ctx)
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+        return self._invoke(capability.id, arguments, ctx)
 
     async def _invoke(self, capability_id, arguments, ctx):
         yield CapabilityEvent(kind="needs_human", payload={"ask": HitlAsk(
@@ -122,8 +122,8 @@ class _AsksButNotResumable(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
-        return self._invoke(capability_id, arguments, ctx)
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+        return self._invoke(capability.id, arguments, ctx)
 
     async def _invoke(self, capability_id, arguments, ctx):
         yield CapabilityEvent(kind="needs_human", payload={"ask": HitlAsk(

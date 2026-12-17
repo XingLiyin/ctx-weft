@@ -280,7 +280,7 @@ async def test_gateway_emits_before_tool_result():
     ctx.event_bus.subscribe(None, collect(seen))
 
     class Tool(_Echo):
-        async def invoke(self, capability_id, arguments, ctx):
+        async def invoke(self, capability, arguments, ctx):
             await ctx.emit_event("progress", {"call": ctx.invocation_id})
             assert seen[-1].type == EventType.PROVIDER_EVENT
             yield CapabilityEvent(kind="result", payload={"content": "ok"})

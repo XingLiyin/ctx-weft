@@ -89,7 +89,7 @@ async def test_tool_call_id_threads_through_provider_extra() -> None:
         session_id="s1", tenant_id="default", task_id="p1", agent_id="a1",
         extra={"tool_call_id": "tc_thread"},
     )
-    async for _ev in provider.invoke(f"{PROVIDER_NAME}:delegate_task", {"title": "c", "task_prompt": "p"}, ctx):
+    async for _ev in provider.invoke(ToolCapability(provider=PROVIDER_NAME, id=f"{PROVIDER_NAME}:delegate_task", name="delegate_task"), {"title": "c", "task_prompt": "p"}, ctx):
         pass
 
     assert len(tm.staged) == 1
@@ -114,7 +114,7 @@ class _DispatchProvider(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
             yield CapabilityEvent(kind="result", payload={"content": "Sub-task scheduled."})
         return _run()
@@ -138,7 +138,7 @@ class _PlanDispatchProvider(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
             yield CapabilityEvent(kind="result", payload={"content": "Plan scheduled."})
         return _run()
@@ -243,7 +243,7 @@ class _AssessProvider(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
             yield CapabilityEvent(kind="result", payload={"content": "human reply"})
         return _run()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.core.capabilities.skill_executor import (
     SkillExecutorCapabilityProvider,
 )
@@ -58,7 +59,7 @@ async def test_dispatch_routes_by_qualified_and_passes_bare_name() -> None:
     ctx = ProviderContext(session_id="s1", tenant_id="default", skill_name="local_skill__pdf")
     events = [
         ev async for ev in executor.invoke(
-            "skill_executor:list_files", {"pattern": "**/*"}, ctx,
+            ToolCapability(provider="skill_executor", id="skill_executor:list_files", name="list_files"), {"pattern": "**/*"}, ctx,
         )
     ]
     assert any(e.kind == "result" for e in events)
@@ -70,7 +71,7 @@ async def test_unknown_qualified_skill_errors() -> None:
     executor = SkillExecutorCapabilityProvider(_Registry([_FakeSkillProvider()]))
     ctx = ProviderContext(session_id="s1", tenant_id="default", skill_name="local_skill__missing")
     events = [
-        ev async for ev in executor.invoke("skill_executor:list_files", {}, ctx)
+        ev async for ev in executor.invoke(ToolCapability(provider="skill_executor", id="skill_executor:list_files", name="list_files"), {}, ctx)
     ]
     assert any(e.kind == "error" and e.payload.get("code") == "SKILL_NOT_FOUND" for e in events)
 
@@ -85,7 +86,7 @@ async def test_read_file_returns_one_window_not_the_whole_file() -> None:
     ctx = ProviderContext(session_id="s1", tenant_id="default", skill_name="local_skill__pdf")
     events = [
         ev async for ev in executor.invoke(
-            "skill_executor:read_file", {"path": "references/long.md"}, ctx,
+            ToolCapability(provider="skill_executor", id="skill_executor:read_file", name="read_file"), {"path": "references/long.md"}, ctx,
         )
     ]
     content = next(e.payload["content"] for e in events if e.kind == "result")
@@ -98,7 +99,7 @@ async def test_read_file_pages_forward_by_offset() -> None:
     ctx = ProviderContext(session_id="s1", tenant_id="default", skill_name="local_skill__pdf")
     events = [
         ev async for ev in executor.invoke(
-            "skill_executor:read_file", {"path": "x", "offset": 2001, "limit": 2}, ctx,
+            ToolCapability(provider="skill_executor", id="skill_executor:read_file", name="read_file"), {"path": "x", "offset": 2001, "limit": 2}, ctx,
         )
     ]
     content = next(e.payload["content"] for e in events if e.kind == "result")
@@ -111,7 +112,7 @@ async def test_read_file_bad_window_is_tool_error_not_crash() -> None:
     ctx = ProviderContext(session_id="s1", tenant_id="default", skill_name="local_skill__pdf")
     events = [
         ev async for ev in executor.invoke(
-            "skill_executor:read_file", {"path": "x", "offset": 0}, ctx,
+            ToolCapability(provider="skill_executor", id="skill_executor:read_file", name="read_file"), {"path": "x", "offset": 0}, ctx,
         )
     ]
     assert any(e.kind == "error" and e.payload.get("code") == "SKILL_EXEC_ERROR" for e in events)
@@ -126,7 +127,7 @@ async def test_exec_schema_and_dispatch_use_command_only() -> None:
     assert cap.input_schema["required"] == ["command"]
     command = 'python "$SKILL_DIR/scripts/run.py" | formatter > out.txt'
     events = [event async for event in executor.invoke(
-        "skill_executor:exec_script", {"command": command}, ctx,
+        ToolCapability(provider="skill_executor", id="skill_executor:exec_script", name="exec_script"), {"command": command}, ctx,
     )]
     assert provider.exec_called_with == ("pdf", command, ctx)
     assert events[-1].kind == "result"
@@ -159,7 +160,7 @@ async def test_each_operation_resolves_its_own_context_concurrently():
                 for s, name in [("a", "pdf"), ("b", "sheet"), ("a", "pdf")]]
 
     async def call(ctx):
-        return [e async for e in executor.invoke("skill_executor:list_files", {}, ctx)]
+        return [e async for e in executor.invoke(ToolCapability(provider="skill_executor", id="skill_executor:list_files", name="list_files"), {}, ctx)]
 
     results = await asyncio.gather(*(call(ctx) for ctx in contexts))
     assert all(any(e.kind == "result" for e in events) for events in results)
@@ -174,6 +175,6 @@ async def test_duplicate_reference_is_rejected_without_invoking_either_provider(
     first, second = _FakeSkillProvider(), _FakeSkillProvider()
     executor = SkillExecutorCapabilityProvider(_Registry([first, second]))
     ctx = ProviderContext(session_id="s", skill_name="local_skill__pdf")
-    events = [e async for e in executor.invoke("skill_executor:list_files", {}, ctx)]
+    events = [e async for e in executor.invoke(ToolCapability(provider="skill_executor", id="skill_executor:list_files", name="list_files"), {}, ctx)]
     assert events[-1].payload["code"] == "AMBIGUOUS_SKILL"
     assert first.list_files_called_with is None and second.list_files_called_with is None

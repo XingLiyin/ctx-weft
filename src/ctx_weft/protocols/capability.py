@@ -316,10 +316,11 @@ class ToolCapabilityProvider(CapabilityProvider, ABC):
     @abstractmethod
     def invoke(
         self,
-        capability_id: str,
+        capability: ToolCapability,
         arguments: dict[str, Any],
         ctx: ProviderContext,
     ) -> AsyncIterator[CapabilityEvent]: ...
+    # capability 是本次选定并通过鉴权的工具。Provider 只读取它，不修改共享的工具描述。
     # Gateway 注入 ``ctx.invocation_id``（本次执行的唯一 id）：需要支持取消的 provider 应据此登记
     # 在途句柄（任务/进程/请求），以便后续 cancel(invocation_id) 对应。``ctx.extra["tool_call_id"]``
     # 是发起本次调用的模型 tool_call id（可重放，用于 §6 配对），与 invocation_id 区别见两者文档。

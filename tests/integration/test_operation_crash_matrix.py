@@ -125,7 +125,7 @@ async def test_ot06_finished_but_memory_write_crashed_backfills(tmp_path):
         async def retrieve(self, ctx): return [self._cap()]
         async def describe(self, ctx): return CapabilityProviderInfo(name=self.name)
         async def cancel(self, i, ctx): return None
-        def invoke(self, cid, args, ctx):
+        def invoke(self, capability, args, ctx):
             async def _r():
                 calls.append(1)
                 yield CapabilityEvent(kind="result", payload={"content": "re-run!"})

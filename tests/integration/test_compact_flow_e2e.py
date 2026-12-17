@@ -86,7 +86,7 @@ class _NoopToolProvider(ToolCapabilityProvider):
     async def cancel(self, invocation_id: str, ctx: ProviderContext) -> None:
         return None
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._handle()
 
     async def _handle(self) -> AsyncIterator[CapabilityEvent]:

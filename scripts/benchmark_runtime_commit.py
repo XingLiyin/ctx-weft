@@ -111,7 +111,7 @@ class _Ping(ToolCapabilityProvider):
     async def retrieve(self, ctx): return [self._cap()]
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name)
 
-    def invoke(self, cid, args, ctx):
+    def invoke(self, capability, args, ctx):
         async def _r():
             yield CapabilityEvent(kind="result", payload={"content": "pong"})
         return _r()

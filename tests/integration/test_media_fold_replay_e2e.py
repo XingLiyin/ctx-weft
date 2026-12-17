@@ -157,7 +157,7 @@ class _EchoToolProvider(ToolCapabilityProvider):
     async def cancel(self, invocation_id: str, ctx: ProviderContext) -> None:
         return None
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._handle()
 
     async def _handle(self) -> AsyncIterator[CapabilityEvent]:
@@ -694,7 +694,7 @@ async def test_restored_image_is_folded_at_segment_boundary_and_can_be_restored_
     # 再取一次仍可用——走真的 provider 实例
     provider = next(p for p in runtime.providers.get_capability_providers()
                     if p.name == "media")
-    events = [ev async for ev in provider.invoke("media:get_image", {"ref": ref_a}, ctxp)]
+    events = [ev async for ev in provider.invoke(ToolCapability(provider="media", id="media:get_image", name="get_image"), {"ref": ref_a}, ctxp)]
     assert [e.kind for e in events] == ["result"], f"provider 报错：{events}"
     payload = events[0].payload
     content = payload["content"]

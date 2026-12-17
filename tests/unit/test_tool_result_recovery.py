@@ -87,7 +87,7 @@ class _Big(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
             yield CapabilityEvent(kind="result", payload={"content": self._text})
         return _run()
@@ -181,7 +181,7 @@ async def test_tail_evidence_reachable_via_read_tool_output():
 
     async def _read(args):
         out = ""
-        async for ev in reader.invoke("results:read_tool_output", args, ctx.provider_ctx):
+        async for ev in reader.invoke(ToolCapability(provider="results", id="results:read_tool_output", name="read_tool_output"), args, ctx.provider_ctx):
             out = ev.payload.get("content", out)
         return out
 

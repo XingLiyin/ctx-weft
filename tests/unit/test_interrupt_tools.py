@@ -62,11 +62,11 @@ class _ToolProvider(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=2)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
-            self.calls.append(capability_id)
+            self.calls.append(capability.id)
             if self._on_invoke:
-                self._on_invoke(capability_id)
+                self._on_invoke(capability.id)
             if self._block is not None:
                 if self._started is not None:
                     self._started.set()

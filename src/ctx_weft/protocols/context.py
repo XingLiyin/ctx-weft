@@ -57,7 +57,6 @@ class ProviderContext:
     timestamp: datetime | None = None  # None 时 provider 自填 now
     skill_name: str = ""  # 供 SkillExecutorCapabilityProvider 读取
     extra: dict[str, Any] = field(default_factory=dict)
-    binding_revision: str = ""  # execution version of the selected tool, set by gateway
 
     async def emit_event(self, name: str, data: dict[str, Any], *, version: int = 1) -> None:
         """Publish JSON data through the current step's bus and round gate.

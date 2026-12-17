@@ -66,7 +66,7 @@ class _Prov(ToolCapabilityProvider):
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name, capability_count=1)
     async def cancel(self, invocation_id, ctx) -> None: return None
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
             # provider 把混合内容整个放进 content，不再分两处交。
             content = ([TextPart(text=self._text), *self._parts]
@@ -234,7 +234,7 @@ async def test_all_text_content_list_does_not_switch_to_parts_mode():
             super().__init__("")
             self._raw = content
 
-        def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+        def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
             async def _run():
                 yield CapabilityEvent(kind="result", payload={"content": self._raw})
             return _run()

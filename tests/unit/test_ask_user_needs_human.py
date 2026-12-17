@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.core.capabilities.control_tools import ControlCapabilityProvider
 from ctx_weft.core.models.session import Session
 from ctx_weft.core.models.task import Task
@@ -39,7 +40,7 @@ async def test_ask_user_yields_a_needs_human_event_with_reply_as_result():
     provider = ControlCapabilityProvider()
     _register_session(provider)
     events = [ev async for ev in provider.invoke(
-        "control:ask_user", {"questions": [{"text": "你的名字？"}]}, _ctx("call_1"))]
+        ToolCapability(provider="control", id="control:ask_user", name="ask_user"), {"questions": [{"text": "你的名字？"}]}, _ctx("call_1"))]
     kinds = [ev.kind for ev in events]
     assert kinds[-1] == "needs_human"                  # 且是最后一个
     ask = events[-1].payload["ask"]
@@ -63,5 +64,5 @@ async def test_ask_user_no_longer_sets_session_status_itself():
     provider = ControlCapabilityProvider()
     session = _register_session(provider)
     _ = [ev async for ev in provider.invoke(
-        "control:ask_user", {"questions": []}, _ctx("call_1"))]
+        ToolCapability(provider="control", id="control:ask_user", name="ask_user"), {"questions": []}, _ctx("call_1"))]
     assert not hasattr(session, "status")

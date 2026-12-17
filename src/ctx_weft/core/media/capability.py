@@ -410,9 +410,9 @@ class MediaCapabilityProvider(ToolCapabilityProvider):
         return None
 
     def invoke(
-        self, capability_id: str, arguments: dict[str, Any], ctx: ProviderContext,
+        self, capability: ToolCapability, arguments: dict[str, Any], ctx: ProviderContext,
     ) -> AsyncIterator[CapabilityEvent]:
-        return self._handle(capability_id, arguments, ctx)
+        return self._handle(capability.id, arguments, ctx)
 
     async def _handle(
         self, capability_id: str, arguments: dict[str, Any], ctx: ProviderContext,

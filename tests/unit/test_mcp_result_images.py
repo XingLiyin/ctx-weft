@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.protocols import ImagePart, TextPart
 from ctx_weft.providers.capability_mcp.provider import (
     MCPCapabilityProvider,
@@ -113,7 +114,7 @@ async def test_invoke_puts_images_into_the_result_content():
     async def _noop() -> None: return None
     p._ensure_connected = _noop                      # type: ignore[method-assign]
 
-    events = [ev async for ev in p.invoke("mcp:shot:screenshot", {}, None)]
+    events = [ev async for ev in p.invoke(ToolCapability(provider="mcp:shot", id="mcp:shot:screenshot", name="screenshot"), {}, None)]
     assert len(events) == 1
     payload = events[0].payload
     assert payload["content"] == [TextPart(text="done"),
@@ -134,6 +135,6 @@ async def test_invoke_omits_the_channel_key_when_there_is_no_image():
     async def _noop() -> None: return None
     p._ensure_connected = _noop                      # type: ignore[method-assign]
 
-    events = [ev async for ev in p.invoke("mcp:shot:t", {}, None)]
+    events = [ev async for ev in p.invoke(ToolCapability(provider="mcp:shot", id="mcp:shot:t", name="t"), {}, None)]
     assert events[0].payload == {"content": "plain", "metadata": {"is_error": False}}
     assert type(events[0].payload["content"]) is str

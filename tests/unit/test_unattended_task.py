@@ -286,7 +286,7 @@ class _GatedTool(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._run()
 
     async def _run(self):
@@ -311,7 +311,7 @@ class _AskUserLike(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._run(ctx)
 
     async def _run(self, ctx):

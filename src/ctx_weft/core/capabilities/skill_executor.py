@@ -203,11 +203,11 @@ class SkillExecutorCapabilityProvider(ToolCapabilityProvider):
 
     def invoke(
         self,
-        capability_id: str,
+        capability: ToolCapability,
         arguments: dict[str, Any],
         ctx: ProviderContext,
     ) -> AsyncIterator[CapabilityEvent]:
-        return self._dispatch(capability_id, arguments, ctx)
+        return self._dispatch(capability.id, arguments, ctx)
 
     async def _dispatch(
         self,

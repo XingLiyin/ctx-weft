@@ -113,7 +113,7 @@ async def test_bare_wire_ids_get_distinct_records_and_are_not_reconcluded():
         async def list(self, ctx): return [self._cap()]
         async def retrieve(self, ctx): return [self._cap()]
         async def describe(self, ctx): return CapabilityProviderInfo(name=self.name)
-        def invoke(self, cid, args, ctx) -> AsyncIterator[CapabilityEvent]:
+        def invoke(self, capability, args, ctx) -> AsyncIterator[CapabilityEvent]:
             async def _r(): yield CapabilityEvent(kind="result", payload={"content": "x"})
             return _r()
         async def cancel(self, i, ctx): return None

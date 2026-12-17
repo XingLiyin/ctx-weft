@@ -53,7 +53,7 @@ class _Tool(ToolCapabilityProvider):
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name)
     async def cancel(self, i, ctx): return None
 
-    def invoke(self, cid, args, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, args, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _r():
             self.calls += 1
             yield CapabilityEvent(kind="result", payload={"content": "ok"})
@@ -160,7 +160,7 @@ async def test_invoked_is_durable_before_the_provider_runs():
     gw, store, tool, authz, state, ctx = _harness()
     seen: list[bool] = []
 
-    def _probing_invoke(cid, args, pctx) -> AsyncIterator[CapabilityEvent]:
+    def _probing_invoke(capability, args, pctx) -> AsyncIterator[CapabilityEvent]:
         async def _r():
             evs = [se.event for se in await store.read_range("s1", include_types=CAP_TYPES)]
             seen.append(any(e.type == EventType.CAPABILITY_INVOKED for e in evs))

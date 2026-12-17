@@ -176,6 +176,8 @@ ALM 保存 `ModelChoice(account, model, config)`，派发时解析为 `ResolvedM
 
 ## 6. 能力调用、鉴权与恢复
 
+CapabilityGateway 将选中的 `ToolCapability`、执行参数和 `ProviderContext` 分别传给 Provider。工具绑定版本随工具描述传递，恢复时继续核对已记录的绑定版本。
+
 Provider 声明 capability，resolver 按引用绑定，gateway 负责解析及调用。鉴权器与 Provider 通过 registry 接线；人工审批通过统一 HITL 服务，不能在宿主或工具中另外维护审批决定缓存。
 
 控制工具以 `core/capabilities/control_tools.py` 的实际注册为准。当前使用 `switch_task`、`delegate_task`、`delegate_plan`、`ask_user`、`report_observation`、`update_task_metadata`。`finish_task` 仅保留旧事件/恢复名称，不是当前注册的可调用工具；不得根据历史文档重新暴露。`report_observation` 返回结构化观察结果，由 ObserveStep 应用。

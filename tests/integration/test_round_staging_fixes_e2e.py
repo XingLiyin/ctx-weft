@@ -293,7 +293,7 @@ class _SlowTool(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, args, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, args, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._run()
 
     async def _run(self):

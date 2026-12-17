@@ -23,6 +23,7 @@ from ctx_weft.protocols.capability import (
     Capability,
     CapabilityEvent,
     CapabilityProviderInfo,
+    ToolCapability,
     ToolCapabilityProvider,
 )
 from ctx_weft.protocols.context import ProviderContext
@@ -120,11 +121,11 @@ class ResultsCapabilityProvider(ToolCapabilityProvider, SpillSink):
 
     def invoke(
         self,
-        capability_id: str,
+        capability: ToolCapability,
         arguments: dict[str, Any],
         ctx: ProviderContext,
     ) -> AsyncIterator[CapabilityEvent]:
-        return self._dispatch(capability_id, arguments, ctx)
+        return self._dispatch(capability.id, arguments, ctx)
 
     async def _dispatch(
         self, capability_id: str, arguments: dict[str, Any], ctx: ProviderContext,

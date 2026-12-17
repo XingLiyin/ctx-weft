@@ -54,7 +54,7 @@ class _Prov(ToolCapabilityProvider):
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name, capability_count=1)
     async def cancel(self, invocation_id, ctx) -> None: return None
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         async def _run():
             content = ([TextPart(text=self._text), *self._parts]
                        if self._parts else self._text)

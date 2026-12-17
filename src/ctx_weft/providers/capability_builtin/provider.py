@@ -25,6 +25,7 @@ from ctx_weft.protocols.capability import (
     Capability,
     CapabilityEvent,
     CapabilityProviderInfo,
+    ToolCapability,
     ToolCapabilityProvider,
 )
 from ctx_weft.protocols.context import ProviderContext
@@ -173,7 +174,7 @@ class BuiltinToolsCapabilityProvider(ToolCapabilityProvider):
 
     def invoke(
         self,
-        capability_id: str,
+        capability: ToolCapability,
         arguments: dict[str, Any],
         ctx: ProviderContext,
     ) -> AsyncIterator[CapabilityEvent]:
@@ -181,7 +182,7 @@ class BuiltinToolsCapabilityProvider(ToolCapabilityProvider):
         extra["http_timeout_sec"] = self._cfg.http_timeout_sec
         extra["http_max_response_bytes"] = self._cfg.http_max_response_bytes
         ctx = dataclasses.replace(ctx, extra=extra)
-        return self._dispatch(capability_id, arguments, ctx)
+        return self._dispatch(capability.id, arguments, ctx)
 
     async def _dispatch(
         self,

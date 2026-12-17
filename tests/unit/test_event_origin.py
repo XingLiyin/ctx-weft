@@ -268,7 +268,7 @@ async def test_capability_gateway_events_have_loop_capability_gateway_origin():
         async def describe(self, ctx):
             return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-        def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+        def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
             async def _run():
                 yield CapabilityEvent(kind="progress", payload={"data": "working"})
                 yield CapabilityEvent(kind="result", payload={"content": "ok"})

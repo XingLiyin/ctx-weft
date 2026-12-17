@@ -72,7 +72,7 @@ class _SlowEffectTool(ToolCapabilityProvider):
     async def retrieve(self, ctx): return [self._cap()]
     async def describe(self, ctx): return CapabilityProviderInfo(name=self.name)
 
-    def invoke(self, capability_id, arguments, ctx):
+    def invoke(self, capability, arguments, ctx):
         async def _run():
             with open(self._effects, "a", encoding="utf-8") as f:
                 f.write(f"EFFECT {datetime.now(UTC).isoformat()}\n")

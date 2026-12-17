@@ -505,11 +505,11 @@ class ControlCapabilityProvider(ToolCapabilityProvider, SessionScopedCapabilityP
 
     def invoke(
         self,
-        capability_id: str,
+        capability: ToolCapability,
         arguments: dict[str, Any],
         ctx: ProviderContext,
     ) -> AsyncIterator[CapabilityEvent]:
-        return self._handle(capability_id, arguments, ctx)
+        return self._handle(capability.id, arguments, ctx)
 
     async def _handle(
         self,

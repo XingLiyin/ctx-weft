@@ -64,7 +64,7 @@ def test_provider_without_resume_is_not_human_resumable():
     """Negative case: tool provider with no resume method at all."""
 
     class PlainToolProvider:
-        async def invoke(self, capability_id, arguments, ctx):
+        async def invoke(self, capability, arguments, ctx):
             yield CapabilityEvent(kind="result", payload={"text": "ok"})
 
     assert not isinstance(PlainToolProvider(), HumanResumable)

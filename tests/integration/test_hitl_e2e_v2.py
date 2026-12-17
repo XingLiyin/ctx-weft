@@ -105,7 +105,7 @@ class _RecordingBashTool(ToolCapabilityProvider):
     def _cap() -> ToolCapability:
         return ToolCapability(provider="fs", id="fs:bash_exec", name="bash_exec", description="run a shell command")
 
-    def invoke(self, capability_id, args, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, args, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._run(args)
 
     async def _run(self, args: dict) -> AsyncIterator[CapabilityEvent]:

@@ -303,7 +303,7 @@ class CapabilityProvider(ABC):
     async def describe(self, ctx) -> CapabilityProviderInfo: ...
 
 class ToolCapabilityProvider(CapabilityProvider):
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]: ...
+    def invoke(self, capability: ToolCapability, arguments, ctx) -> AsyncIterator[CapabilityEvent]: ...
     async def cancel(self, invocation_id, ctx) -> None: ...
 ```
 
@@ -323,7 +323,9 @@ class ToolCapability(Capability):
     side_effects: bool = False
 ```
 
-自定义 Provider 的 `list()` 和 `retrieve()` 应返回已填好来源和模型名称的 Capability。可以在构造时传入 `qualified_name`，也可以覆写 `qualify(capability)` 并在返回前写入 `cap.qualified_name = self.qualify(cap)`。引擎核对 `cap.provider` 和注册名，按 `cap.qualified_name` 匹配模型调用，再将原始 `cap.id` 交给 Provider。
+自定义 Provider 的 `list()` 和 `retrieve()` 应返回已填好来源和模型名称的 Capability。可以在构造时传入 `qualified_name`，也可以覆写 `qualify(capability)` 并在返回前写入 `cap.qualified_name = self.qualify(cap)`。引擎核对 `cap.provider` 和注册名，按 `cap.qualified_name` 匹配模型调用。
+
+调用时收到的是本次选定的工具对象。通过 `capability.id` 分派，通过 `capability.binding_revision` 复核资源绑定。不要在 Provider 中修改这个对象。
 
 **CapabilityEvent** — invoke 流式返回：`kind ∈ {"progress","stdout","stderr","result","error"}`；
 最终结果放 `payload.content`，错误放 `payload.code` + `payload.message`。
@@ -1138,7 +1140,7 @@ class DatabaseProvider(ToolCapabilityProvider):
             side_effects=False,
         )]
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability: ToolCapability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         return self._run(arguments)
 
     async def _run(self, args) -> AsyncIterator[CapabilityEvent]:

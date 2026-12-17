@@ -37,7 +37,7 @@ class _WorkTool(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    async def invoke(self, capability_id, arguments, ctx):
+    async def invoke(self, capability, arguments, ctx):
         yield CapabilityEvent(kind="result", payload={"content": "Progress saved; the goal remains unfinished."})
 
     async def cancel(self, invocation_id, ctx):

@@ -38,7 +38,7 @@ class _BlockingTool(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
+    def invoke(self, capability, arguments, ctx) -> AsyncIterator[CapabilityEvent]:
         self.invoke_saw_invocation_id = ctx.invocation_id   # provider correlates cancel by this
         async def _run():
             self.started.set()

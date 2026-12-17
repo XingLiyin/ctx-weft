@@ -89,7 +89,7 @@ class _ExternalEffectTool(ToolCapabilityProvider):
     async def describe(self, ctx):
         return CapabilityProviderInfo(name=self.name, capability_count=1)
 
-    def invoke(self, capability_id, arguments, ctx):
+    def invoke(self, capability, arguments, ctx):
         async def _run():
             self.invocations.append(ctx.invocation_id)
             proc = await asyncio.create_subprocess_exec(

@@ -185,7 +185,7 @@ async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only
             return replace(super()._cap(), provider=self.name, id="kb:find",
                            name="find", qualified_name="kb__find")
 
-        async def invoke(self, capability_id, arguments, ctx):
+        async def invoke(self, capability, arguments, ctx):
             target, = (p for p in ctx.capability_providers if p.name == candidate.name)
             yield CapabilityEvent(kind="pin", payload={"capabilities": await target.list(ctx), "atomic": True})
             yield CapabilityEvent(kind="result", payload={"content": "found"})

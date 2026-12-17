@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.core.capabilities.control_tools import ControlCapabilityProvider
 from ctx_weft.core.capabilities.skill_executor import SkillExecutorCapabilityProvider
 from ctx_weft.core.media.capability import MediaCapabilityProvider
@@ -77,12 +78,12 @@ async def test_mcp_alias_only_affects_model_name_and_never_mutates_cached_discov
     for cap, name in zip(caps, names, strict=True):
         assert cap.provider == provider.name and cap.id == f"mcp:demo:{name}"
         assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cap.qualified_name)
-        assert [event.kind async for event in provider.invoke(cap.id, {}, ctx)] == ["result"]
+        assert [event.kind async for event in provider.invoke(cap, {}, ctx)] == ["result"]
         session.call_tool.assert_awaited_with(name, arguments={})
     caps[0].provider = "wrong"
     again = await provider.retrieve(ctx)
     assert again[0].provider == "mcp:demo"
     assert again[1:] == caps[1:]
     session.list_tools.assert_awaited_once()
-    assert [event.kind async for event in provider.invoke("mcp:other:short", {}, ctx)] == ["error"]
+    assert [event.kind async for event in provider.invoke(ToolCapability(provider="mcp:other", id="mcp:other:short", name="short"), {}, ctx)] == ["error"]
     assert session.call_tool.await_count == len(names)
