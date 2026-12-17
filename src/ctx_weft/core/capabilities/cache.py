@@ -201,14 +201,14 @@ class CapabilityCache:
 
     # ── per-task pin 区 ───────────────────────────────────────────────────────
 
-    def pin(self, agent_id: str, task_id: str, caps: list[Capability], *, atomic: bool = False) -> None:
+    def pin(self, agent_id: str, task_id: str, caps: list[Capability], *, atomic: bool = False) -> list[str]:
         """运行期把能力加进当前 task 的可用面（provider 的 `pin` 事件经 gateway 落到这里）。
 
         按 id 去重并遵守模板禁用。显式配置 max_pins 时，超限的原子组整批拒绝，
-        非原子批次按插入顺序移除最早的能力。
+        非原子批次按插入顺序移除最早的能力。返回本批中最终保留的 ID，含先前已固定的项。
         """
         if not task_id or not caps:
-            return
+            return []
         forbidden = self._forbidden.get(agent_id) or set()
         slot = list(self._pinned.get(task_id, ()))
         live = self.available(agent_id, task_id)
@@ -239,8 +239,11 @@ class CapabilityCache:
         else:
             groups.update(frozenset((cid,)) for cid in added)
         self._retain_complete(task_id, slot, groups)
+        retained = {c.id for c in self._pinned[task_id]}
+        accepted = list(dict.fromkeys(c.id for c in caps if c.id in added and c.id in retained))
         logger.info("Capability pin accepted: task=%s batch=%d total=%d",
-                    task_id, len(caps), len(self._pinned[task_id]))
+                    task_id, len(accepted), len(retained))
+        return accepted
 
     def _retain_complete(self, task_id, slot, groups):
         ids = {cap.id for cap in slot}

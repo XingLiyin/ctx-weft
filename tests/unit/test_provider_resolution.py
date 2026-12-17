@@ -187,8 +187,9 @@ async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only
 
         async def invoke(self, capability, arguments, ctx):
             target, = (p for p in ctx.capability_providers if p.name == candidate.name)
-            yield CapabilityEvent(kind="pin", payload={"capabilities": await target.list(ctx), "atomic": True})
-            yield CapabilityEvent(kind="result", payload={"content": "found"})
+            pin = CapabilityEvent(kind="pin", payload={"capabilities": await target.list(ctx), "atomic": True})
+            yield pin
+            yield CapabilityEvent(kind="result", payload={"content": ",".join(pin.payload["accepted_ids"])})
 
     async def resolve(ctx):
         calls.append(ctx.task_id)
@@ -217,7 +218,8 @@ async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only
     base = await prepare()
     first = await build_llm_request(ctx, state, base)
     assert [t.name for t in first.tools] == ["kb__find"]
-    assert not (await gateway.invoke("kb__find", {}, state, ctx)).is_error
+    found = await gateway.invoke("kb__find", {}, state, ctx)
+    assert not found.is_error and found.content == "mcp:a:search"
     second = await build_llm_request(ctx, state, base, turn=2)
     assert {t.name for t in second.tools} == {"kb__find", "mcp__a__search"}
     assert first.system == second.system and first.messages == second.messages

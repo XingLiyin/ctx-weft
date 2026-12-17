@@ -1064,10 +1064,12 @@ class CapabilityGateway:
                     # 「把这批能力加进当前 task 的可用面」。**与 needs_human 相反，不 break**：
                     # 后续请求从 cache 重选工具，保留已经编译的基础 Prompt。
                     caps = ev.payload.get("capabilities") or []
+                    atomic = ev.payload.get("atomic") is True
                     if provider_ctx is not None:
-                        caps = await self._validate_pins(caps, provider_ctx)
-                    self._cache.pin(state.agent.id, state.task.id, caps,
-                                    atomic=ev.payload.get("atomic") is True)
+                        caps = await self._validate_pins(caps, provider_ctx, atomic=atomic)
+                    ev.payload["accepted_ids"] = self._cache.pin(
+                        state.agent.id, state.task.id, caps, atomic=atomic,
+                    )
         finally:
             aclose = getattr(events, "aclose", None)
             if aclose is not None:
@@ -1150,26 +1152,45 @@ class CapabilityGateway:
             await ctx.hitl.close_for_tool_call(ctx.provider_ctx.session_id, tool_call_id)
         return memory_id
 
-    async def _validate_pins(self, caps, ctx):
+    async def _validate_pins(self, caps, ctx, *, atomic):
         # A discovery tool can propose other providers' capabilities. Only the
         # target's authorized listing supplies the executable definitions.
         owners = self._resolved.by_name if self._resolved else {p.name: p for p in self._providers}
+        requests = {}
+        for proposed in caps:
+            requests.setdefault(proposed.provider, []).append(proposed.id)
         snapshots = {}
         result = []
         for proposed in caps:
             name = proposed.provider
             provider = owners.get(name)
             if provider is None:
-                raise ValueError("Pin provider unavailable")
+                if atomic:
+                    raise ValueError("Pin provider unavailable")
+                continue
             if name not in snapshots:
-                with provider_call(ctx, provider):
-                    snapshots[name] = await provider.list(ctx)
-            matches = [c for c in snapshots[name] if c.id == proposed.id and c.kind == proposed.kind]
-            if (len(matches) != 1 or matches[0].binding_revision != proposed.binding_revision
-                    or matches[0].qualified_name != proposed.qualified_name):
-                raise ValueError("Pin target unavailable or ambiguous")
-            matches[0].validate_for(name)
-            result.append(matches[0])
+                try:
+                    with provider_call(ctx, provider):
+                        rows = await provider.get(requests[name], ctx)
+                    indexed = {}
+                    for row in rows:
+                        indexed[row.id] = row if row.id not in indexed else None
+                    snapshots[name] = indexed
+                except PersistenceUnavailableError:
+                    raise
+                except Exception:
+                    if atomic:
+                        raise
+                    logger.warning("Cannot list pin targets from %s", name, exc_info=True)
+                    snapshots[name] = {}
+            match = snapshots[name].get(proposed.id)
+            if (match is None or match.kind != proposed.kind or match.binding_revision != proposed.binding_revision
+                    or match.qualified_name != proposed.qualified_name):
+                if atomic:
+                    raise ValueError("Pin target unavailable or ambiguous")
+                continue
+            match.validate_for(name)
+            result.append(match)
         return result
 
     # ── 重跑授权（spec: tool-operations）──────────────────────────────────────

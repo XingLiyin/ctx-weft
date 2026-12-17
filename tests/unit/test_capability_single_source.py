@@ -52,7 +52,10 @@ def test_pin_respects_template_forbidden() -> None:
     """模板 forbidden 是硬边界：运行期 pin 不能绕过它。"""
     cache = CapabilityCache()
     cache.put("agt_1", [_tool("mcp:a:search")], forbidden_ids={"mcp:x:danger"})
-    cache.pin("agt_1", "tsk_1", [_tool("mcp:x:danger"), _tool("mcp:y:ok")])
+    accepted = cache.pin("agt_1", "tsk_1", [_tool("mcp:x:danger"), _tool("mcp:y:ok")])
+    assert accepted == ["mcp:y:ok"]
+    assert cache.pin("agt_1", "tsk_1", [_tool("mcp:x:danger")]) == []
+    assert cache.pin("agt_1", "tsk_1", [_tool("mcp:y:ok")]) == accepted
 
     ids = {c.id for c in cache.available("agt_1", "tsk_1")}
     assert "mcp:x:danger" not in ids
@@ -114,6 +117,13 @@ def test_unlimited_pins_still_reject_forbidden_atomic_group() -> None:
     with pytest.raises(ValueError, match="Cannot pin the complete group"):
         cache.pin("a", "task", [_tool("mcp:p:ok"), _tool("mcp:p:denied")], atomic=True)
     assert cache.available("a", "task") == [first]
+
+
+def test_pin_receipt_excludes_evicted_and_repeated_entries() -> None:
+    cache = CapabilityCache(max_pins=2)
+    a, b, c = [_tool(f"mcp:p:t{i}") for i in range(3)]
+    assert cache.pin("a", "task", [a, b, c, b]) == [b.id, c.id]
+    assert cache.available("a", "task") == [b, c]
 
 
 def test_pin_lru_evicts_oldest_and_count_does_not_grow() -> None:

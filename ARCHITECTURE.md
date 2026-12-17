@@ -146,7 +146,7 @@ Observe 继续决定是否折段并生成报告，以固定观察输入调用 `f
 
 宿主可在 `ProviderRegistry` 上登记一个 `ProviderResolver`，以 `ProviderSet` 返回本次附加的 `ToolRegistration`。Runtime 在任务派发、独立 Observe 和手动压缩入口调用 `resolve(ctx)`，合并静态成员、动态成员和策略。执行中的 Prepare、工具授权、调用和恢复共享同一个只读结果。解析失败或重名时终止本次装配。未登记 Resolver 的宿主继续使用静态成员。资源权限、连接和复用策略由宿主解释。
 
-每次 Prepare 重新执行召回。任务内 pin 在下一次模型请求中更新工具列表，不重写先前的基础 Prompt。重新派发和后续请求按当前成员、绑定版本及原子依赖组复核 pin。诊断通过 `ctx.extra["prompt_diagnostic"]` 标明只读请求，宿主可省略无法安全复现的动态能力。
+每次 Prepare 重新执行召回。模板必选项按 Provider 批量 get()，与 retrieve() 的结果合并后去重并排除禁用项。get(index, ctx) 接受单个 ID 或 ID 列表，批量按输入顺序返回命中项并去重。模板可使用兼容别名，Prompt、pin 与执行路径核对规范 ID。小清单默认扫描一次 list()，大清单可按上下文维护索引。工具恢复策略在能力绑定时校验。执行时使用已绑定的工具，SkillExecutor 还核对当前任务中 Skill 的绑定身份。执行阶段不重复召回。任务内 pin 默认逐项过滤模板禁用项，显式请求原子模式时整组校验。Gateway 在恢复 Provider 事件流前将本批保留的能力 ID 写入 `payload["accepted_ids"]`。任务内 pin 在下一次模型请求中更新工具列表，不重写先前的基础 Prompt。重新派发和后续请求按当前成员、绑定版本及原子依赖组复核 pin。诊断通过 `ctx.extra["prompt_diagnostic"]` 标明只读请求，宿主可省略无法安全复现的动态能力。
 没有新 Organizer 注册、公开 Plan/prepare/apply、ContextVar 或 CompactSnapshot。
 默认实现复用有界的不可变正文缓存，始终重新检查活动成员，按租户/会话隔离缓存键。
 普通工具通过调用/结果关联识别完成状态；被排除出对话协议的派发/silent 调用通过非渲染
