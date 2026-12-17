@@ -29,8 +29,8 @@ Listed as `name(param: type)` — optional params are marked `?`. Full descripti
 
 #### {{ group.name }} {{ noun_plural }}{% if group.description %}
 
-{{ group.description }}{% endif %}
-When {{ action }} these {{ noun_plural }}, prefix the {{ noun }} name with `{{ group.prefix }}`, exactly as shown below.
+{{ group.description }}{% endif %}{% if group.prefix %}
+When {{ action }} these {{ noun_plural }}, prefix the {{ noun }} name with `{{ group.prefix }}`, exactly as shown below.{% endif %}
 {{ capability_items(group.entries, section.kind == 'tool') }}{% endfor %}{% if not loop.last %}
 
 {% endif %}{% endfor %}{% endif %}

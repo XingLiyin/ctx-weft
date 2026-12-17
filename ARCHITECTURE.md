@@ -174,6 +174,8 @@ ALM 保存 `ModelChoice(account, model, config)`，派发时解析为 `ResolvedM
 - 已关闭任务的 full / lean 胶囊是装配时的可选视图。预算选择不等于持久折叠；真正 demotion 才修改记录。无可用摘要时保留 raw 证据，不造空胶囊。
 - 更改提示词先读 `core/assembler/prompt_assets/README.md`，同时核对 en / zh 资源及渲染、预算和协议测试。
 
+能力可用关键字参数 `group=CapabilityGroup(id, name, description, prefix)` 声明展示分组。各类型按 Provider 与组 ID 分组，说明只展示一次，空前缀不生成调用提示。未分组的能力仍使用 Provider 说明。分组随编译时的能力定义读取，不写入持久引用，不参与路由、权限或原子 pin 校验。pin 后当前请求只更新工具，下一次 Prepare 才将仍有效的分组装配到基础 Prompt。
+
 ## 6. 能力调用、鉴权与恢复
 
 CapabilityGateway 将选中的 `ToolCapability`、执行参数和 `ProviderContext` 分别传给 Provider。工具绑定版本随工具描述传递，恢复时继续核对已记录的绑定版本。

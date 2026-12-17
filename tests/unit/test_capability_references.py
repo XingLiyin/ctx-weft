@@ -74,6 +74,35 @@ async def test_provider_description_uses_context_and_invalidates_compiled_base()
     assert calls == [(ctx.provider_ctx.tenant_id, ctx.provider_ctx.session_id)] * 2
 
 
+async def test_explicit_groups_share_an_owner_and_refresh_without_changing_refs():
+    from dataclasses import replace
+    from ctx_weft.protocols import CapabilityGroup
+
+    inputs, state, ctx, _ = await setup()
+    provider = ctx.assembler.deps.capability_provider_index["test"]
+    provider.describe = AsyncMock(side_effect=AssertionError("all entries have explicit groups"))
+    inventory = CapabilityGroup("a", "Inventory", "Inventory usage", "assets__")
+    tickets = CapabilityGroup("b", "Tickets", "Ticket usage")
+    provider.capabilities = [
+        ToolCapability(provider="test", id="test:" + name, name=name, group=group,
+                       qualified_name=group.prefix + name)
+        for name, group in (("read", inventory), ("open", tickets), ("write", inventory))
+    ]
+    inputs.capabilities[:] = [ref(cap.id) for cap in provider.capabilities]
+    first = await build_llm_request(ctx, state, inputs)
+    body = text(first)
+    assert body.count("Inventory usage") == body.count("Ticket usage") == 1
+    assert body.index("Inventory usage") < body.index("assets__write") < body.index("Ticket usage")
+    assert "`assets__`" in body and "`test__`" not in body and "``" not in body
+    assert [t.name for t in first.tools] == ["assets__read", "open", "assets__write"]
+    assert "Inventory usage" not in json.dumps(inputs.to_payload())
+    provider.capabilities[1].group = replace(tickets, description="Updated instructions")
+    assert "Updated instructions" in text(await build_llm_request(ctx, state, inputs))
+    provider.capabilities[2].group = replace(inventory, description="Conflict")
+    with pytest.raises(ValueError, match="Inconsistent capability group"):
+        await build_llm_request(ctx, state, inputs)
+
+
 async def test_historical_compile_reads_current_definitions_and_skill_body():
     inputs, state, ctx, _ = await setup()
     payload = inputs.for_request([], [ref("test:read")]).to_payload()

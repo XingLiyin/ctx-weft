@@ -29,8 +29,8 @@
 
 #### {{ group.name }} {{ noun_plural }}{% if group.description %}
 
-{{ group.description }}{% endif %}
-{{ action }}这些{{ noun_plural }}时，{{ noun }}名前要加 `{{ group.prefix }}` 前缀，与下面列出的写法完全一致。
+{{ group.description }}{% endif %}{% if group.prefix %}
+{{ action }}这些{{ noun_plural }}时，{{ noun }}名前要加 `{{ group.prefix }}` 前缀，与下面列出的写法完全一致。{% endif %}
 {{ capability_items(group.entries, section.kind == 'tool') }}{% endfor %}{% if not loop.last %}
 
 {% endif %}{% endfor %}{% endif %}

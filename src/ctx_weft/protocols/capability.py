@@ -130,6 +130,20 @@ def normalize_recovery_policy(value: object) -> RecoveryPolicy:
 
 # ── Capability 基类 + 三个子类 ─────────────────────────────────────────────────
 
+@dataclass(frozen=True)
+class CapabilityGroup:
+    """Provider-local presentation metadata shared by related capabilities."""
+
+    id: str
+    name: str
+    description: str = ""
+    prefix: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.id.strip() or not self.name.strip():
+            raise ValueError("Capability group requires an id and name")
+
+
 @dataclass
 class Capability:
     id: str
@@ -141,6 +155,7 @@ class Capability:
     provider: str = field(kw_only=True)
     qualified_name: str = field(default="", kw_only=True)
     binding_revision: str = field(default="", kw_only=True)
+    group: CapabilityGroup | None = field(default=None, kw_only=True)
     # Only for matching existing template policy. Never use aliases to dispatch.
     template_aliases: tuple[str, ...] = field(default=(), kw_only=True)
 

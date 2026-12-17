@@ -111,7 +111,8 @@ async def capability_blocks(refs, resolved, deps):
     from ctx_weft.core.assembler.context import json_value
 
     descriptions = await provider_descriptions(
-        [ref["provider"] for ref in refs if (ref["provider"], ref["id"]) in resolved], deps)
+        [ref["provider"] for ref in refs
+         if (cap := resolved.get((ref["provider"], ref["id"]))) is not None and cap.group is None], deps)
     blocks = []
     for ref in refs:
         cap = resolved.get((ref["provider"], ref["id"]))
@@ -186,7 +187,7 @@ class CapabilitySource:
         # ── kind="tool" → LLMTool ────────────────────────────────────────────
         # provider_name → description（live：MCP connect 后才有；deps 持有 provider 对象）
         descriptions = await provider_descriptions(
-            [cap.provider for cap in capabilities], deps)
+            [cap.provider for cap in capabilities if cap.group is None], deps)
 
         def _provider_meta(cap: Capability) -> tuple[str, str]:
             pname = cap.provider

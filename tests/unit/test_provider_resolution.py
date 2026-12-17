@@ -152,7 +152,9 @@ async def test_atomic_group_revalidated_without_losing_independent_pin():
     assert not cache.available("a", "t")
 
 
-async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only_tools():
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only_tools(grouped):
+    from ctx_weft.protocols import CapabilityGroup
     from ctx_weft.core.assembler.assembler import AssemblerDeps, ContextAssembler
     from ctx_weft.core.assembler.sources.capability import CapabilitySource
     from ctx_weft.core.loop.capability_gateway import CapabilityGateway
@@ -166,6 +168,12 @@ async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only
     calls, recalls = [], []
 
     class Candidate(_Echo):
+        def _cap(self):
+            cap = super()._cap()
+            if grouped:
+                return replace(cap, group=CapabilityGroup("inventory", "Assets", "Inventory instructions"))
+            return cap
+
         async def retrieve(self, ctx):
             assert self in ctx.capability_providers
             assert "batch" not in ctx.extra
@@ -174,6 +182,7 @@ async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only
             return []
 
         async def describe(self, ctx):
+            assert not grouped
             return CapabilityProviderInfo(name=self.name, description="Inventory instructions")
 
     candidate = Candidate()

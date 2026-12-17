@@ -165,7 +165,7 @@ def _capability_facts(context, purpose: str, capabilities=None) -> list[dict[str
             ]
         if not candidates:
             continue
-        groups: dict[str, dict[str, Any]] = {}
+        groups: dict[tuple[str, str | None], dict[str, Any]] = {}
         ungrouped = []
         for block in candidates:
             cap = block["definition"]
@@ -178,12 +178,17 @@ def _capability_facts(context, purpose: str, capabilities=None) -> list[dict[str
             if not provider:
                 ungrouped.append(item)
                 continue
-            group = groups.setdefault(provider, dict(
-                name=provider,
-                prefix=qualify(provider) + "__",
-                description=(block["metadata"].get("provider_description") or "").strip(),
-                entries=[],
-            ))
+            explicit = cap.get("group")
+            key = (provider, explicit["id"] if explicit else None)
+            if explicit:
+                info = dict(name=explicit["name"], prefix=explicit["prefix"],
+                            description=explicit["description"].strip())
+            else:
+                info = dict(name=provider, prefix=qualify(provider) + "__",
+                            description=(block["metadata"].get("provider_description") or "").strip())
+            group = groups.setdefault(key, dict(**info, entries=[]))
+            if explicit and any(group[k] != v for k, v in info.items()):
+                raise ValueError(f"Inconsistent capability group {key!r}")
             group["entries"].append(item)
         sections.append(dict(kind=kind, ungrouped=ungrouped, groups=list(groups.values())))
     return sections
