@@ -1,4 +1,5 @@
 """Record dependencies needed by the frozen desktop runtime."""
+import hashlib
 import importlib.util
 import zipfile
 from importlib.machinery import EXTENSION_SUFFIXES
@@ -67,3 +68,6 @@ def test_native_wheel_keeps_data_and_rejects_unexpected_code(tmp_path, monkeypat
             assert archive.read("ctx_weft/template.jinja") == b"template"
             assert binary_name in archive.namelist()
             assert not any(name.endswith((".py", ".pyc")) for name in archive.namelist())
+            assert archive.read("ctx_weft-0.1.0.dist-info/ctx_weft_source.sha256").strip().decode() == (
+                hashlib.sha256(source.read_bytes()).hexdigest()
+            )

@@ -1,0 +1,13 @@
+FROM python:3.11-slim-trixie AS build
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ccache && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY native-build-requirements.txt ./
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r native-build-requirements.txt
+COPY ctx_weft-*-py3-none-any.whl ./
+RUN --mount=type=cache,target=/root/.cache/pip set -- ctx_weft-*-py3-none-any.whl; pip install "./$1[builtin,mcp,skills,llm,sql]"
+COPY build_ctx_weft_nuitka.py ./
+RUN --mount=type=cache,target=/root/.cache/nuitka NUITKA_CACHE_DIR=/root/.cache/nuitka \
+    python build_ctx_weft_nuitka.py --source-wheel ctx_weft-*-py3-none-any.whl --output-dir /out
+
+FROM scratch AS artifacts
+COPY --from=build /out/ /

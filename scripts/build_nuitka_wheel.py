@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -36,7 +38,9 @@ def build_wheel(source_wheel: Path, output_dir: Path, work: Path, jobs: int) -> 
     from wheel.wheelfile import WheelFile
 
     unpacked = work / "unpacked"
-    with zipfile.ZipFile(source_wheel) as archive:
+    source_bytes = source_wheel.read_bytes()
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    with zipfile.ZipFile(io.BytesIO(source_bytes)) as archive:
         archive.extractall(unpacked)
     metadata_path, = unpacked.glob("*.dist-info/METADATA")
     metadata = BytesParser().parsebytes(metadata_path.read_bytes())
@@ -75,6 +79,7 @@ def build_wheel(source_wheel: Path, output_dir: Path, work: Path, jobs: int) -> 
     platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
     tag = Tag(python_tag.interpreter, python_tag.abi, platform)
     info = metadata_path.parent
+    (info / "ctx_weft_source.sha256").write_text(source_digest + "\n", encoding="ascii")
     (info / "RECORD").unlink(missing_ok=True)
     (info / "WHEEL").write_text(
         "Wheel-Version: 1.0\nGenerator: ctx-weft Nuitka build\n"
