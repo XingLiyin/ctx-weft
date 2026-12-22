@@ -81,7 +81,7 @@ async def test_dynamic_tools_do_not_change_the_cached_base():
     ctx.capability_cache = CapabilityCache()
     initial = ToolCapability(provider="test", id="test:read", name="read", purposes=["act"])
     pinned = ToolCapability(provider="test", id="test:extra", name="extra", purposes=["act"])
-    ctx.capability_cache.put("a", [initial])
+    ctx.capability_cache.pin("a", "t", [initial])
     first = await build_llm_request(ctx, state, inputs)
     ctx.capability_cache.pin("a", "t", [pinned])
     ctx.assembler.deps.capability_provider_index["test"].capabilities.append(pinned)

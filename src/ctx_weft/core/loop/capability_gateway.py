@@ -35,12 +35,16 @@ from ctx_weft.protocols.events import EventBus
 from ctx_weft.core.hitl.registry import (
     HITL_STAGE_AUTHZ, HITL_STAGE_RERUN, HITL_STAGE_TOOL)
 from ctx_weft.protocols.hitl import HITL_OUTCOME_REJECTED, HitlDecision
-from ctx_weft.core.capabilities.cache import CapabilityCache
+from ctx_weft.core.capabilities.cache import (
+    CapabilityCache, DuplicateCapabilityName, forbidden_by_template, matches_pin_reference, pin_identity, pin_reference,
+)
+from ctx_weft.core.models.status import TERMINAL_TASK_STATUSES
 from ctx_weft.core.utils.clock import now_utc
 from ctx_weft.core.utils.ids import generate_id, is_internal_call_id
 from ctx_weft.protocols.capability import (
     AuthorizationDecision, Authorizer, CapabilityProvider,
-    RecoveryPolicy, RerunAuthorizer, ToolCapability, ToolCapabilityProvider,
+    RecoveryPolicy, RerunAuthorizer, SkillCapability, SkillCapabilityProvider,
+    ToolCapability, ToolCapabilityProvider,
     RerunContext, normalize_recovery_policy, qualify,
 )
 from ctx_weft.protocols.content import ContentPart, TextPart
@@ -395,8 +399,10 @@ class CapabilityGateway:
         interrupted_tools: set | None = None,
         spill_sink: SpillSink | None = None,
         resolved=None,
+        execution_registry=None,
     ) -> None:
         self._cache = capability_cache
+        self._execution_registry = execution_registry
         self._pending_results = pending_results if pending_results is not None else {}
         self._wait_storage = wait_storage
         self._unstarted_tools = unstarted_tools if unstarted_tools is not None else {}
@@ -430,6 +436,126 @@ class CapabilityGateway:
         self._spill_tail_chars = max(0, spill_tail_chars)
         self._spill_sink = spill_sink
 
+    async def _resolve_pinned_tool(self, tool_name, state, ctx, *, forbidden, bound):
+        task_id = state.task.id
+        reference = self._cache.pin_reference_by_name(task_id, tool_name, candidates=bound)
+        if reference is None:
+            return None
+        provider = self._provider_index.get(reference["provider"])
+        if provider is None or (self._resolved is not None and self._resolved.by_name.get(provider.name) is not provider):
+            return None
+        try:
+            with provider_call(ctx.provider_ctx, provider):
+                cap = await provider.get(reference["id"], ctx.provider_ctx)
+            if not isinstance(cap, ToolCapability) or cap.qualified_name != tool_name:
+                return None
+            cap.validate_for(provider.name)
+            if (not matches_pin_reference(reference, cap)
+                    or not self._cache.matches_pin(task_id, cap, agent_id=state.agent.id, forbidden=forbidden)):
+                return None
+            return cap
+        except PersistenceUnavailableError:
+            raise
+        except Exception:
+            logger.warning("Cannot resolve pinned tool %s", tool_name, exc_info=True)
+            return None
+
+    async def _recover_capability(self, tool_name, facts, prompt, state, ctx):
+        """Resolve the prior call from committed references without relevance retrieval."""
+        from ctx_weft.core.capabilities.resolver import CapabilityResolver, capability_ref
+
+        owners = {p.name: p for p in self._providers}
+        template = state.extra.get("template")
+        forbidden = {ref.capability_id for ref in template.capability_refs
+                     if ref.mode == "forbidden"} if template else set()
+        cached = self._cache.get_by_qualified_name(state.agent.id, tool_name, state.task.id, forbidden=forbidden)
+
+        task_pins = {(ref.get("provider"), ref.get("id")): ref
+                     for group in prompt.get("task_pins", []) or [] if isinstance(group, dict)
+                     for ref in group.get("capabilities", []) if isinstance(ref, dict)}
+
+        def same_binding(cap):
+            reference = task_pins.get((cap.provider, cap.id))
+            return reference is None or matches_pin_reference(reference, cap)
+
+        snapshot = prompt.get("prompt_snapshot")
+        if isinstance(snapshot, dict):
+            # Older persisted requests nested the capability blocks under prompt_snapshot.
+            prompt = {**snapshot, **{key: prompt[key] for key in ("tool_names",) if key in prompt}}
+
+        def references(field):
+            return [ref for ref in (prompt.get(field) or []) if isinstance(ref, dict)
+                    and all(isinstance(ref.get(key), str) and ref[key] for key in ("provider", "id"))]
+
+        # Earlier snapshots stored the complete initial capability blocks and
+        # the model-facing tool definitions instead of lists of references.
+        legacy_capabilities = []
+        for block in prompt.get("capabilities") or []:
+            if not isinstance(block, dict) or "definition" not in block:
+                continue
+            definition, metadata = block.get("definition") or {}, block.get("metadata") or {}
+            provider, cid = metadata.get("provider_name"), definition.get("id")
+            if isinstance(provider, str) and provider and isinstance(cid, str) and cid:
+                legacy_capabilities.append(({"provider": provider, "id": cid}, metadata, definition))
+        tool_refs = references("tools")
+        legacy_tools = [ref for ref, metadata, definition in legacy_capabilities
+                        if definition.get("kind") == "tool" and metadata.get("capability_name") == tool_name]
+        raw_tools = prompt.get("tools") or []
+        legacy_format = bool(legacy_capabilities) or any(
+            isinstance(tool, dict) and "name" in tool and "id" not in tool for tool in raw_tools)
+        names = prompt.get("tool_names")
+        if facts and facts.capability_id:
+            # Old invocation events may lack the owner; the canonical ID remains useful.
+            provider_names = [facts.provider] if facts.provider else (
+                [cached.provider] if cached and cached.id == facts.capability_id else self._provider_index)
+            refs = [{"provider": name, "id": facts.capability_id} for name in provider_names]
+        elif "tool_names" in prompt and (not isinstance(names, list) or tool_name not in names):
+            return None, None
+        elif legacy_tools:
+            refs = legacy_tools
+        elif "tools" in prompt and not legacy_format:
+            refs = tool_refs
+            # In version 1 the compiler preserves reference order and omits
+            # unavailable tools. Equal-length lists therefore give the exact ID.
+            if (prompt.get("version") == 1 and isinstance(names, list)
+                    and len(names) == len(refs) == len(raw_tools)
+                    and names.count(tool_name) == 1):
+                refs = [refs[names.index(tool_name)]]
+        elif cached is not None:
+            refs = [capability_ref(cached)]
+        else:
+            # Pre-reference records: resolve conventional qualified names via
+            # the owning provider, still requiring an exact canonical ID.
+            refs = [{"provider": name, "id": name + ":" + tool_name[len(name) + 2:]}
+                    for name in self._provider_index if tool_name.startswith(name + "__")]
+
+        resolved, _ = await CapabilityResolver.resolve_refs(
+            refs, providers=owners, ctx=ctx.provider_ctx, cache=self._cache)
+        matches = [cap for cap in resolved.values() if isinstance(cap, ToolCapability)
+                   and cap.qualified_name == tool_name and "act" in cap.purposes
+                   and same_binding(cap) and not cap.matches_policy(forbidden)]
+        if len(matches) != 1:
+            return None, None
+        cap = matches[0]
+        if cap.provider != "skill_executor":
+            return cap, None
+
+        skill_name = ctx.provider_ctx.skill_name
+        if not skill_name or prompt.get("skill_name", skill_name) != skill_name:
+            return None, None
+        skill_refs = [ref for ref in references("capabilities")
+                      if isinstance(owners.get(ref["provider"]), SkillCapabilityProvider)]
+        skill_refs.extend(ref for ref, metadata, definition in legacy_capabilities
+                          if definition.get("kind") == "skill" and metadata.get("capability_name") == skill_name)
+        if not skill_refs and "capabilities" not in prompt:
+            skill_refs = [capability_ref(skill) for skill in self._cache.available(state.agent.id, state.task.id, forbidden=forbidden)
+                          if isinstance(skill, SkillCapability) and skill.qualified_name == skill_name]
+        skills, _ = await CapabilityResolver.resolve_refs(
+            skill_refs, providers=owners, ctx=ctx.provider_ctx, cache=self._cache)
+        matching = [skill for skill in skills.values() if isinstance(skill, SkillCapability)
+                    and skill.qualified_name == skill_name and same_binding(skill) and not skill.matches_policy(forbidden)]
+        return cap, matching[0] if len(matching) == 1 else None
+
     async def invoke(
         self,
         tool_name: str,
@@ -438,12 +564,15 @@ class CapabilityGateway:
         ctx: LoopContext,
         tool_call_id: str = "",
         reentry: bool = False,
+        recovery_prompt: dict | None = None,
     ) -> InvocationResult:
         """执行一次工具调用，返回结构化结果。
 
         tool_call_id：发起本次调用的 LLM tool_call id（spec/06 §5），透传给派发工具用于委派回填。
         编排：解析 → 授权 → 脱敏 → 执行(流式) → 记录；各步细节见私有 helper。
         """
+        if recovery_prompt is not None and not reentry:
+            raise ValueError("Recovery references require a reentry invocation")
         pending_key = (state.session.id, tool_call_id)
         pending = self._pending_results.get(pending_key) if tool_call_id else None
         if pending is not None:
@@ -467,31 +596,6 @@ class CapabilityGateway:
         # 别的操作的 completed 短路、回放错结果）。改成普通入参之后泄漏不可能发生。
         ledger_key = tool_call_id if is_internal_call_id(tool_call_id) else None
 
-        # 1. Lookup capability（只处理 kind="tool"）。控制工具的全局可达性由 CapabilityCache 的
-        # session 全局区保证（get_by_qualified_name 回退），gateway 无需特殊逻辑。
-        if self._resolved is not None:
-            await self._cache.revalidate_pins(
-                state.agent.id, state.task.id, ctx.provider_ctx, owners=self._resolved.by_name)
-        cap = self._cache.get_by_qualified_name(state.agent.id, tool_name, state.task.id)
-        if (not isinstance(cap, ToolCapability) or cap.kind != "tool" or
-                (self._resolved is not None and
-                 (self._resolved.tool_owners.get(cap.id, cap.provider) != cap.provider
-                  or cap.id in self._resolved.by_name))):
-            return await self._error_and_record(
-                state, ctx, tool_name, invocation_id,
-                runtime_prompt('unknown_tool', tool=tool_name),
-                is_dispatch, is_silent, tool_call_id,
-            )
-
-        # 第四维 `invocation_key`：**同一次调用**才算合法重入（复审 I3）。用原始参数，
-        # 不是改写后的——冷路径 reconcile 拿的就是对话里记着的原始参数。
-        # Existing approval keys remain valid for legacy tools. A changed
-        # stable binding may not reuse an approval for the same display name.
-        identity = tool_name
-        if cap.binding_revision or cap.id != cap.provider + ":" + cap.name:
-            identity = json.dumps([cap.id, cap.provider, cap.binding_revision, tool_name])
-        inv_key = invocation_key(identity, arguments)
-
         # 2. 重跑授权（spec: tool-operations）——**先于事前授权**。
         #
         # 账本里已经有一条 started 记录，意思是这次调用上一轮跑到过 provider，副作用
@@ -513,7 +617,47 @@ class CapabilityGateway:
             # 而要查的那个 `ledger_key` 必定属于本 task。
             facts = fold_operations(await load_events_of_types(
                 ctx.event_store, ctx.provider_ctx.session_id,
-                CAP_FOLD_EVENT_TYPES, task_id=state.task.id)).get(ledger_key)
+                CAP_FOLD_EVENT_TYPES, task_id=state.task.id,
+                payload_equals=(("tool_call_id",), ledger_key))).get(ledger_key)
+
+        recovered_skill = None
+        extra = getattr(state, "extra", {})
+        forbidden = forbidden_by_template(extra.get("template"))
+        origin = getattr(state, "origin", "")
+        if origin in (EventOrigin.LOOP_OBSERVE, EventOrigin.LOOP_BACKGROUND_OBSERVE):
+            purpose = "observe"
+        elif origin in (EventOrigin.LOOP_ACT, EventOrigin.LOOP_RECONCILE) or recovery_prompt is not None:
+            purpose = "act"
+        elif origin == EventOrigin.LOOP_RECOGNIZE_INTENT:
+            purpose = "recognize_intent"
+        else:
+            purpose = getattr(getattr(state, "prompt_inputs", None), "purpose", None)
+        bound = extra.get("bound_capabilities")
+        if bound is None:
+            bound = self._cache.available(state.agent.id, state.task.id, forbidden=forbidden)
+        if recovery_prompt is not None:
+            cap, recovered_skill = await self._recover_capability(tool_name, facts, recovery_prompt, state, ctx)
+        else:
+            cap = await self._resolve_pinned_tool(tool_name, state, ctx, forbidden=forbidden, bound=bound)
+        observe_refs = extra.get("observe_capability_refs") if purpose == "observe" else None
+        if (not isinstance(cap, ToolCapability) or cap.kind != "tool" or
+                (purpose is not None and purpose not in cap.purposes) or
+                (observe_refs is not None and pin_identity(cap) not in observe_refs) or
+                (self._resolved is not None and
+                 (self._resolved.tool_owners.get(cap.id, cap.provider) != cap.provider
+                  or cap.id in self._resolved.by_name))):
+            return await self._error_and_record(
+                state, ctx, tool_name, invocation_id,
+                runtime_prompt('unknown_tool', tool=tool_name),
+                is_dispatch, is_silent, tool_call_id,
+            )
+
+        # Existing approval keys remain valid for legacy tools. A changed
+        # stable binding may not reuse an approval for the same display name.
+        identity = tool_name
+        if cap.binding_revision or cap.id != cap.provider + ":" + cap.name:
+            identity = json.dumps([cap.id, cap.provider, cap.binding_revision, tool_name])
+        inv_key = invocation_key(identity, arguments)
 
         # 2a. 同逻辑调用重入且已有结局 → 复用结果，**这里就 return**。
         #
@@ -566,6 +710,16 @@ class CapabilityGateway:
                 runtime_prompt('unknown_tool', tool=tool_name),
                 is_dispatch, is_silent, tool_call_id,
             )
+
+        if recovery_prompt is not None:
+            caps = [cap, recovered_skill] if recovered_skill is not None else [cap]
+            async with self._cache.publication_lock(state.task.id):
+                try:
+                    if getattr(state.task, "status", None) not in TERMINAL_TASK_STATUSES:
+                        self._cache.pin(state.agent.id, state.task.id, caps,
+                                        atomic=recovered_skill is not None, forbidden=forbidden)
+                except (DuplicateCapabilityName, ValueError):
+                    logger.warning("Recovered capability cannot be pinned: %s", cap.id, exc_info=True)
 
         if facts is not None and facts.invoked and not facts.finished and not unstarted:
             if normalize_recovery_policy(
@@ -736,10 +890,20 @@ class CapabilityGateway:
         )
 
         if cap.provider == "skill_executor":
+            if recovery_prompt is not None:
+                skills = [recovered_skill] if recovered_skill is not None else []
+            else:
+                skills = [c for c in bound if isinstance(c, SkillCapability)
+                          and self._cache.matches_pin(state.task.id, c, agent_id=state.agent.id, forbidden=forbidden)
+                          and (self._resolved is None or c.provider in self._resolved.by_name)]
             provider_ctx.extra["_bound_skills"] = {
                 (c.provider, c.id, c.qualified_name, c.binding_revision)
-                for c in self._cache.available(state.agent.id, state.task.id) if c.kind == "skill"
+                for c in skills
             }
+            assigned = [skill for skill in skills if skill.qualified_name == provider_ctx.skill_name]
+            if len(assigned) == 1:
+                skill = assigned[0]
+                provider_ctx.extra["_bound_skill"] = (skill.provider, skill.id, skill.name, skill.version)
 
         # 执行期异常不在这里补任何「结束」事件：`CapabilityInvoked` 已发而
         # `CapabilityFinished` 未发，**正是**「副作用可能已发生、结果不可判定」这个
@@ -1067,9 +1231,8 @@ class CapabilityGateway:
                     atomic = ev.payload.get("atomic") is True
                     if provider_ctx is not None:
                         caps = await self._validate_pins(caps, provider_ctx, atomic=atomic)
-                    ev.payload["accepted_ids"] = self._cache.pin(
-                        state.agent.id, state.task.id, caps, atomic=atomic,
-                    )
+                    ev.payload["accepted_ids"] = await self._commit_pins(
+                        state, invocation_id, provider_ctx, caps, atomic=atomic)
         finally:
             aclose = getattr(events, "aclose", None)
             if aclose is not None:
@@ -1077,6 +1240,77 @@ class CapabilityGateway:
                 with contextlib.suppress(Exception):
                     await aclose()
         return out
+
+    async def _commit_pins(self, state, invocation_id, provider_ctx, caps, *, atomic):
+        from ctx_weft.core.loop.driver import make_event
+        agent_id, task_id = state.agent.id, state.task.id
+        extra = getattr(state, "extra", {})
+        forbidden = forbidden_by_template(extra.get("template"))
+        observe_id = (extra.get("observe_id", "") if getattr(state, "origin", "") in
+                      (EventOrigin.LOOP_OBSERVE, EventOrigin.LOOP_BACKGROUND_OBSERVE) else "")
+
+        def can_pin():
+            status = getattr(state.task, "status", None)
+            return (status not in TERMINAL_TASK_STATUSES
+                    or (status != "CANCELED" and observe_id
+                        and self._execution_registry is not None
+                        and self._execution_registry.is_running(state.run_id, task_id=task_id)))
+
+        lock = self._cache.publication_lock(task_id)
+        await lock.acquire()
+        held = True
+        deferred = False
+
+        def release():
+            nonlocal held
+            if held:
+                held = False
+                lock.release()
+
+        try:
+            if not can_pin():
+                return []
+            accepted_ids = self._cache.preview_pin(agent_id, task_id, caps, atomic=atomic, forbidden=forbidden)
+            if not accepted_ids:
+                return []
+            accepted = [cap for cap in caps if cap.id in accepted_ids]
+            event = make_event(state, EventType.CAPABILITY_PINNED, payload={
+                "invocation_id": invocation_id,
+                "tool_call_id": provider_ctx.extra.get("tool_call_id", "") if provider_ctx else "",
+                "atomic": atomic,
+                "capabilities": [pin_reference(cap) for cap in accepted],
+                **({"observe_id": observe_id} if observe_id else {}),
+            }, origin=EventOrigin.LOOP_CAPABILITY_GATEWAY)
+
+            def apply():
+                nonlocal accepted_ids
+                try:
+                    # Recovery may confirm after terminal task cleanup.
+                    accepted_ids = (self._cache.pin(agent_id, task_id, accepted, atomic=atomic, forbidden=forbidden)
+                                    if can_pin() else [])
+                    if extra.get("bound_capabilities") is not None:
+                        current = {(cap.provider, cap.id): cap for cap in extra["bound_capabilities"]}
+                        current.update({(cap.provider, cap.id): cap for cap in accepted if cap.id in accepted_ids})
+                        extra["bound_capabilities"] = list(current.values())
+                    refs = extra.get("observe_capability_refs")
+                    if observe_id and refs is not None:
+                        refs.update(pin_identity(cap) for cap in accepted if cap.id in accepted_ids)
+                finally:
+                    # The receipt and pin are now confirmed. Subscribers may acquire
+                    # the session guard or prepare the next request.
+                    release()
+
+            await self._event_bus.emit_batch((event,), on_committed=apply)
+            return accepted_ids
+        except (PersistenceUnavailableError, asyncio.CancelledError):
+            # The bus retains the original batch and callback across storage
+            # recovery. Keep the task's acceptance reserved until that callback.
+            pending = getattr(self._event_bus, "has_pending_storage", None)
+            deferred = pending is not None and pending(state.session.id)
+            raise
+        finally:
+            if not deferred:
+                release()
 
     async def _record_result(
         self, state, ctx, tool_name, invocation_id, sanitized, content, is_error, is_dispatch, is_silent, tool_call_id,

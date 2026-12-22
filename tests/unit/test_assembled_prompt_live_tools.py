@@ -62,7 +62,7 @@ def test_tools_reflect_cache_when_fn_installed() -> None:
     from ctx_weft.core.assembler.sources.capability import build_llm_tools
 
     cache = CapabilityCache()
-    cache.put("agt_1", [_cap("mcp:a:search")])
+    cache.pin("agt_1", "tsk_1", [_cap("mcp:a:search")])
     prompt = AssembledPrompt(system="s", messages=[], tools=[], token_count=0)
     prompt.tools_fn = lambda: build_llm_tools(cache.available("agt_1", "tsk_1"), "act")
 
@@ -134,7 +134,7 @@ async def _compiled(cache, purpose):
 
 async def test_request_tools_follow_pins_without_mutating_compiled_tools() -> None:
     cache = CapabilityCache()
-    cache.put("agt_1", [_cap("mcp:a:search")])
+    cache.pin("agt_1", "tsk_1", [_cap("mcp:a:search")])
     prompt = await _compiled(cache, "act")
     assert [t.name for t in prompt.tools] == ["mcp__a__search"]
 
@@ -146,7 +146,7 @@ async def test_request_tools_follow_pins_without_mutating_compiled_tools() -> No
 async def test_assemble_leaves_compact_tools_empty() -> None:
     """compact 的工具面恒为空——不装 tools_fn。"""
     cache = CapabilityCache()
-    cache.put("agt_1", [_cap("mcp:a:search")])
+    cache.pin("agt_1", "tsk_1", [_cap("mcp:a:search")])
     prompt = await _compiled(cache, "compact")
     assert prompt.tools == []
 

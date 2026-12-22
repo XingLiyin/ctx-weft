@@ -298,7 +298,7 @@ async def test_capability_gateway_events_have_loop_capability_gateway_origin():
     bus.subscribe(None, _collect)
 
     cache = CapabilityCache()
-    cache.put("agt_1", [p._cap()])
+    cache.pin("agt_1", "tsk_1", [p._cap()])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[p], memory=mem, event_bus=bus,
     )

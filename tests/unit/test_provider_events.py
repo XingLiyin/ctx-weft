@@ -13,7 +13,7 @@ from ctx_weft.core.events.commit_gate import CommitGate
 from ctx_weft.core.events.provider_emitter import bind_provider_events, provider_call
 from ctx_weft.core.loop.capability_gateway import CapabilityGateway
 from ctx_weft.core.loop.driver import StepDriver, StepOutcome
-from ctx_weft.core.loop.steps._capabilities import resolve_and_bind
+from tests.assembler_testkit import recall_task_capabilities
 from ctx_weft.core.utils.event import new_event
 from ctx_weft.protocols import CapabilityEvent, EventType, KnowledgeDoc, ProviderContext
 from ctx_weft.protocols.events import EventOrigin, PersistenceUnavailableError
@@ -76,7 +76,7 @@ def recall_driver(ctx, providers):
     async def execute(state, local):
         state.extra["template"] = NS(id="t", capability_refs=[])
         state.task.settings = None
-        await resolve_and_bind(state, local)
+        await recall_task_capabilities(state, local)
         return StepOutcome(None)
 
     return StepDriver({name: NS(name=name, execute=execute) for name in ("prepare", "reconcile")})
@@ -160,6 +160,9 @@ async def test_round_gate_and_snapshot(tmp_path, commit):
 
 async def test_provider_events_preserve_llm_request_ids_and_finalize_order():
     class Tool(_Echo):
+        async def retrieve(self, ctx):
+            return await self.list(ctx)
+
         async def list(self, ctx):
             await ctx.emit_event("listed", {})
             return await super().list(ctx)
@@ -175,8 +178,8 @@ async def test_provider_events_preserve_llm_request_ids_and_finalize_order():
     try:
         sid, _, _ = await _run_one_round(rt)
         events = [row.event for row in await rt.event_store.read_range(sid)]
-        assert any(e.type == EventType.PROVIDER_EVENT and e.payload["name"] == "listed"
-                   and e.origin == EventOrigin.LOOP_ACT for e in events)
+        listed = [e for e in events if e.type == EventType.PROVIDER_EVENT and e.payload["name"] == "listed"]
+        assert listed and all(e.origin == EventOrigin.LOOP_PREPARE for e in listed)
         published = next(e for e in events if e.type == EventType.BLACKBOARD_PUBLISHED)
         assert any(e.type == EventType.PROVIDER_EVENT and e.payload["name"] == "ingesting"
                    and e.run_id == published.run_id and e.origin == published.origin for e in events)
@@ -287,7 +290,7 @@ async def test_gateway_emits_before_tool_result():
 
     tool = Tool()
     cache = CapabilityCache()
-    cache.put(state.agent.id, [tool._cap()])
+    cache.pin(state.agent.id, state.task.id, [tool._cap()])
     gateway = CapabilityGateway(capability_cache=cache, capability_providers=[tool],
                                 memory=memory, event_bus=ctx.event_bus)
 

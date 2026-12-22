@@ -110,7 +110,7 @@ def _harness(provider, *, store=None, threshold=1000, sink=True):
     bus.attach_commit_gate(CommitGate(event_store))
     mem = InMemoryMemoryProvider()
     cache = CapabilityCache()
-    cache.put("agt_1", [provider._cap()])
+    cache.pin("agt_1", "tsk_1", [provider._cap()])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[provider],
         memory=mem, event_bus=bus, spill_threshold=threshold,

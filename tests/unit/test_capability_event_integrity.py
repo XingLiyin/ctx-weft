@@ -98,7 +98,7 @@ def _harness():
                       provider_ctx=pctx, task_manager=_TM(bus),
                       event_store=store)
     cache = CapabilityCache()
-    cache.put("a1", [tool._cap()])
+    cache.pin("a1", "t1", [tool._cap()])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[tool], memory=mem, event_bus=bus,
  provider_authorizers={"fx": authz})

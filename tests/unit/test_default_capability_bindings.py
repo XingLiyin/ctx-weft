@@ -27,6 +27,10 @@ from ctx_weft.providers.capability_skill_local.provider import LocalSkillCapabil
 async def test_direct_tool_list_and_retrieve_are_bound_and_isolated(factory):
     provider = factory()
     ctx = ProviderContext(session_id="session")
+    if isinstance(provider, SkillExecutorCapabilityProvider):
+        assert await provider.retrieve(ctx) == []
+        assert await provider.get(["skill_executor:list_files"], ctx) == []
+        ctx = ctx.derive(skill_name="skills__reports")
     caps = await provider.list(ctx)
     assert caps and caps == await provider.retrieve(ctx)
     for cap in caps:

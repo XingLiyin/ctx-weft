@@ -82,7 +82,7 @@ def _harness(llm, provider):
     mem = InMemoryMemoryProvider()
     hitl, _hitl_reg = make_hitl(bus)
     cache = CapabilityCache()
-    cache.put("ag1", provider._caps())
+    cache.pin("ag1", "t1", provider._caps())
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[provider], memory=mem, event_bus=bus,
     )

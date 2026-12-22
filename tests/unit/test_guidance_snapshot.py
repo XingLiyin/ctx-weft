@@ -110,7 +110,6 @@ async def test_prepare_collects_through_assembler_and_consumes_hint_after_reasse
     step = prepare.PrepareStep()
     monkeypatch.setattr(step, "_estimate_tokens", AsyncMock(return_value=(10, True)))
     monkeypatch.setattr(step, "_should_compact", AsyncMock(return_value=True))
-    monkeypatch.setattr(prepare, "resolve_and_bind", AsyncMock(return_value=[]))
     monkeypatch.setattr(prepare, "make_event", lambda *args, **kwargs: NS())
     monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.commit_round", AsyncMock())
     monkeypatch.setattr(compact, "escalating_compact", AsyncMock(return_value=[]))

@@ -90,3 +90,21 @@ def test_attach_persistence_knows_nothing_about_snapshots() -> None:
     src = inspect.getsource(attach_persistence)
     body = src.rsplit('"""', 1)[-1]
     assert "Snapshot" not in body, body
+
+
+def test_capability_resolution_has_no_assembler_dependency() -> None:
+    """Capability identity and exact provider lookup belong to the capability domain."""
+    offenders = {}
+    for path in sorted((_SRC / "core" / "capabilities").rglob("*.py")):
+        bad = [name for name in _core_imports_of(path)
+               if name == "ctx_weft.core.assembler" or name.startswith("ctx_weft.core.assembler.")]
+        if bad:
+            offenders[str(path.relative_to(_SRC))] = bad
+    for filename in ("capability_gateway.py", "llm_gateway.py"):
+        path = _SRC / "core" / "loop" / filename
+        bad = [name for name in _core_imports_of(path) if name in {
+            "ctx_weft.core.assembler.assembler", "ctx_weft.core.assembler.sources",
+        } or name.startswith("ctx_weft.core.assembler.sources.")]
+        if bad:
+            offenders[str(path.relative_to(_SRC))] = bad
+    assert not offenders

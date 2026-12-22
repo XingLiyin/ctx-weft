@@ -128,7 +128,7 @@ async def test_bare_wire_ids_get_distinct_records_and_are_not_reconcluded():
         resolved_model=model_snapshot(model="m", account=""), sequence_counter=0)
     ctx = LoopContext(assembler=None, llm=None, memory=mem, event_bus=InProcessEventBus(),
                       provider_ctx=pctx)
-    cache = CapabilityCache(); cache.put("a1", [tool._cap()])
+    cache = CapabilityCache(); cache.pin("a1", "t1", [tool._cap()])
     ctx.capability_gateway = CapabilityGateway(
         capability_cache=cache, capability_providers=[tool], memory=mem,
         event_bus=InProcessEventBus())

@@ -83,6 +83,7 @@ class RecognizeIntentStep(Step):
             resolved_model=state.resolved_model,
             template=state.extra.get("template"),
             bound_capabilities=bound,
+            extra={"use_bound_capabilities": True},
             token_counter=ctx.llm.tokenizer.count,
             intent=MetadataIntent(),
         )

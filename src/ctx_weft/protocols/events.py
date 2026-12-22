@@ -199,6 +199,7 @@ class EventType(StrEnum):
     # ── Capability 域 ──
     CAPABILITY_INVOKED = "CapabilityInvoked"
     CAPABILITY_PROGRESS = "CapabilityProgress"
+    CAPABILITY_PINNED = "CapabilityPinned"
     CAPABILITY_FINISHED = "CapabilityFinished"
     # ── ActStep / ObserveStep 子事件 ──
     ACT_TURN_STARTED = "ActTurnStarted"
@@ -876,21 +877,26 @@ class EventStore(Protocol):
     @overload
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: None = None,
     ) -> StoredEvent | None: ...
 
     @overload
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: EventReadProjection,
     ) -> ProjectedStoredEvent | None: ...
 
     @abstractmethod
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: EventReadProjection | None = None,
     ) -> StoredEvent | ProjectedStoredEvent | None:
         """按提交序取该会话**最后一条**指定类型的事件；没有则 None。
+
+        task_id、origin 和 run_id 非空时为精确过滤条件；through_position 为包含式提交上界。
 
         通用读原语，同样不带特定类型的语义。存在的理由是「取最新那一条」必须只读**一条**
         ——用 `read_session_events_of_types` 会把全部同类事件连载荷一起捞回来，对状态快照

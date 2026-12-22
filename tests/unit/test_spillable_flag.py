@@ -90,7 +90,7 @@ def _state_ctx():
 
 def _gw(provider, spill, mem):
     cache = CapabilityCache()
-    cache.put("agt_1", [provider._cap()])
+    cache.pin("agt_1", "tsk_1", [provider._cap()])
     return CapabilityGateway(
         capability_cache=cache, capability_providers=[provider], spill_sink=spill,
         memory=mem, event_bus=InProcessEventBus(), spill_threshold=8000,
@@ -134,7 +134,7 @@ async def test_runtime_uses_only_its_configured_sink_for_all_tools(explicit_sink
     runtime = CtxWeftRuntime(providers=providers, spill_sink=sink if explicit_sink else None)
     try:
         cache = runtime._capability_cache.for_context(ctx.provider_ctx)
-        cache.put(state.agent.id, [first._cap(), second._cap()])
+        cache.pin(state.agent.id, state.task.id, [first._cap(), second._cap()])
         gateway = runtime._build_gateway(mem, ctx.provider_ctx)
         for name in ("mcp__b__dump", "mcp__other__dump"):
             sink.called = False

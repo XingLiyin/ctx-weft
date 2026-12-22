@@ -34,13 +34,10 @@ async def test_prepare_routes_to_compact_then_reassembles_without_retrigger(monk
     rs = PrepareStep()
     async def _est(state, ctx):
         return 100000, True
-    async def _resolve(state, ctx):
-        return []
     async def _should(state, ctx, est):
         return True
 
     monkeypatch.setattr(rs, "_estimate_tokens", _est)
-    monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.resolve_and_bind", _resolve)
     monkeypatch.setattr(rs, "_should_compact", _should)
 
     agent = SimpleNamespace(
@@ -113,14 +110,10 @@ async def test_reason_stashes_bound_capabilities(monkeypatch):
     async def _est(state, ctx):
         return 10, True
 
-    async def _resolve(state, ctx):
-        return sentinel
-
     async def _should(state, ctx, est):
         return False  # no compaction this run
 
     monkeypatch.setattr(rs, "_estimate_tokens", _est)
-    monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.resolve_and_bind", _resolve)
     monkeypatch.setattr(rs, "_should_compact", _should)
 
     agent = SimpleNamespace(
@@ -143,6 +136,8 @@ async def test_reason_stashes_bound_capabilities(monkeypatch):
             return await compiled_test_inputs(inputs, **kwargs)
 
         async def assemble(self, request):
+            assert request.recall_capabilities
+            request.bound_capabilities = sentinel
             return scripted_inputs(SimpleNamespace(token_count=10, system="", messages=[], tools=[]), purpose=request.purpose)
 
     class _Bus:

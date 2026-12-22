@@ -44,6 +44,11 @@ class ProviderContext:
     - trace_id（全链路追踪）
     - invocation_id（capability invoke 时分配，用于 cancel）
     - 时间戳
+
+    When the SDK loads or calls an assigned bound skill, ``extra["_bound_skill"]``
+    contains (provider, canonical id, skill name, version) from its verified
+    capability binding. The Skill Provider must still validate its current scope
+    and version before performing the operation.
     """
 
     session_id: str

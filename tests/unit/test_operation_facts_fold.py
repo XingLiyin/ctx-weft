@@ -110,7 +110,7 @@ def _harness(tool, *, authorizer=None, sink=False):
                       provider_ctx=pctx, task_manager=_TM(bus),
                       event_store=store)
     cache = CapabilityCache()
-    cache.put("a1", [tool._cap()])
+    cache.pin("a1", "t1", [tool._cap()])
     spill_sink = None
     if sink:
         from ctx_weft.providers.capability_results import ResultsCapabilityProvider

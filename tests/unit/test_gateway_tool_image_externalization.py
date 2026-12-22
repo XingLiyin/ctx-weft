@@ -92,7 +92,7 @@ async def _run(parts: list, *, store: MemoryBlobStore | None):
                       provider_ctx=ctxp)
     prov = _Prov(parts)
     cache = CapabilityCache()
-    cache.put("agt_1", [prov._cap()])
+    cache.pin("agt_1", "tsk_1", [prov._cap()])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[prov], memory=mem,
         event_bus=bus, memory_blob_store=store,

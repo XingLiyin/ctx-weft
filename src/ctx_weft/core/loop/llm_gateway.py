@@ -60,7 +60,7 @@ from ctx_weft.core.utils.estimate import (
     estimate_message_tokens,
 )
 from ctx_weft.protocols import LLMMessage, LLMOutageError, TextPart
-from ctx_weft.protocols.events import EventType, PersistenceUnavailableError
+from ctx_weft.protocols.events import EventOrigin, EventType, PersistenceUnavailableError
 
 if TYPE_CHECKING:
     from ctx_weft.core.assembler.context import PromptContext
@@ -577,15 +577,21 @@ def prompt_event_inputs(prompt, messages, tool_refs=None):
                               prompt.tool_refs if tool_refs is None else tool_refs).to_payload()
 
 
-def select_request_tool_refs(inputs, ctx, state):
+def select_request_tool_refs(inputs, ctx, state, *, visible=None):
     """Select live tool references without compiling provider definitions."""
     cache = getattr(ctx, "capability_cache", None)
     if cache is None or inputs.purpose not in {"act", "observe"}:
         return None
-    from ctx_weft.core.assembler.sources.capability import capability_ref
+    from ctx_weft.core.capabilities.resolver import capability_ref
+    from ctx_weft.core.capabilities.cache import forbidden_by_template, pin_identity
 
-    return [capability_ref(cap) for cap in cache.available(state.agent.id, state.task.id)
-            if cap.kind == "tool" and inputs.purpose in cap.purposes]
+    refs = state.extra.get("observe_capability_refs") if inputs.purpose == "observe" else None
+    if visible is None:
+        visible = cache.available(state.agent.id, state.task.id,
+                                  forbidden=forbidden_by_template(state.extra.get("template")))
+    return [capability_ref(cap) for cap in visible
+            if cap.kind == "tool" and inputs.purpose in cap.purposes
+            and (refs is None or pin_identity(cap) in refs)]
 
 
 async def build_llm_request(ctx, state, inputs: PromptContext, *,
@@ -597,16 +603,25 @@ async def build_llm_request(ctx, state, inputs: PromptContext, *,
     state. Only the streaming gateway serializes their event representation.
     """
     from ctx_weft.protocols import LLMRequest
+    from ctx_weft.core.capabilities.cache import forbidden_by_template
 
-    if getattr(ctx, "capability_cache", None) is not None and inputs.purpose in {"act", "observe"}:
+    visible = None
+    cache = getattr(ctx, "capability_cache", None)
+    if cache is not None and inputs.purpose in {"act", "observe"}:
         resolved = ResolvedProviders.for_context(getattr(ctx, "provider_ctx", None))
-        if resolved is not None:
-            await ctx.capability_cache.revalidate_pins(
-                state.agent.id, state.task.id, ctx.provider_ctx, owners=resolved.by_name)
-    tool_refs = select_request_tool_refs(inputs, ctx, state)
+        bound = state.extra.get("bound_capabilities")
+        if bound is None and getattr(ctx.assembler, "has_live_capabilities", lambda _: False)(inputs):
+            bound = list(inputs._capability_values.values())
+            state.extra["bound_capabilities"] = bound
+        if bound is not None:
+            visible = cache.visible_pins(state.agent.id, state.task.id, bound,
+                                         owners=resolved.by_name if resolved is not None else None,
+                                         forbidden=forbidden_by_template(state.extra.get("template")))
+    tool_refs = select_request_tool_refs(inputs, ctx, state, visible=visible)
     prompt = await ctx.assembler.compile(
         inputs, template=state.extra.get("template"),
-        token_counter=ctx.llm.tokenizer.count, reuse=True, trim=True, tool_refs=tool_refs)
+        token_counter=ctx.llm.tokenizer.count, reuse=True, trim=True, tool_refs=tool_refs,
+        tool_capabilities=visible)
     request = LLMRequest(
         model=resolve_llm_identity(state)[0], system=prompt.system,
         messages=[*prompt.messages, *appended_messages], tools=prompt.tools,
@@ -748,6 +763,17 @@ async def _stream_llm_resilient(owner, ctx, state, request, *, inputs=None,
     if emit_stream_events:
         from ctx_weft.protocols.llm import serialize_call_config
         prompt_payload["llm_config"] = serialize_call_config(request.config)
+        cache = getattr(ctx, "capability_cache", None)
+        store = getattr(ctx, "event_store", None)
+        if getattr(state, "origin", "") in (EventOrigin.LOOP_OBSERVE, EventOrigin.LOOP_BACKGROUND_OBSERVE):
+            observe_id = state.extra.get("observe_id")
+            if observe_id:
+                prompt_payload["observe_id"] = observe_id
+        if cache is not None and getattr(state, "origin", "") == EventOrigin.LOOP_ACT:
+            async with cache.publication_lock(state.task.id):
+                if store is not None:
+                    prompt_payload["pin_snapshot_position"] = await store.committed_head(state.session.id)
+                prompt_payload["task_pins"] = cache.pin_snapshot(state.agent.id, state.task.id)
         await bus.emit(make_event(state, EventType.LLM_PROMPT_SENT, payload=prompt_payload))
 
     max_attempts = max(1, int(_cfg_val(ctx, "llm_self_heal_max_attempts", _DEFAULT_MAX_ATTEMPTS)))

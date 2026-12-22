@@ -147,7 +147,7 @@ def _state_ctx():
 
 def _gateway(provider: _EchoProvider, authorizers=None) -> tuple[CapabilityGateway, CapabilityCache]:
     cache = CapabilityCache()
-    cache.put("agt_1", [_cap()])
+    cache.pin("agt_1", "tsk_1", [_cap()])
     gw = CapabilityGateway(
         capability_cache=cache,
         capability_providers=[provider],

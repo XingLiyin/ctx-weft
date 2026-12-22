@@ -27,7 +27,6 @@ from ctx_weft.core.loop.driver import (
     StepOutcome,
     make_event,
 )
-from ctx_weft.core.loop.steps._capabilities import resolve_and_bind
 from ctx_weft.core.loop.steps.recognize_intent import should_recognize_intent
 from ctx_weft.core.models.task import NormalTaskSettings
 from ctx_weft.core.utils.estimate import (
@@ -73,77 +72,71 @@ class PrepareStep(Step):
         options = getattr(getattr(ctx, "execution", None), "options", {})
         after_compact = options.get("after_compact", False)
 
-        # ── 0. token budget guard ─────────────────────────────────────────────
-
-        # ── 1. token 估算 ─────────────────────────────────────────────────────
-        token_estimate, has_baseline = await self._estimate_tokens(state, ctx)
-
-        # ── 2. capability 解析 ────────────────────────────────────────────────
+        # ── 1. 并发收集本轮所有 Source ────────────────────────────────────────
         template = state.extra.get("template")
-        bound_capabilities = await resolve_and_bind(state, ctx)
+        cache = getattr(ctx, "capability_cache", None)
+        settings = state.task.settings
+        purpose = settings.purpose if isinstance(settings, NormalTaskSettings) else "act"
+        # 每次 Prepare 都重新读取暂存回合；压缩前提交后的记录会从 memory 取得。
+        request = ContextRequest(
+            purpose=purpose,
+            scope=state.scope,
+            task=state.task,
+            agent=agent,
+            session=session,
+            resolved_model=state.resolved_model,
+            template=template,
+            bound_capabilities=cache.available(agent.id, state.task.id) if cache is not None else [],
+            token_counter=ctx.llm.tokenizer.count,
+            extra={"staged_memory": _staged_memory(state, ctx)},
+            recall_capabilities=True,
+        )
+        inputs = await ctx.assembler.assemble(request)
+        bound_capabilities = request.bound_capabilities
         # 供下游步骤复用（compact 内联、recognize_intent 并发）：单次解析，多步共享。
         state.extra["bound_capabilities"] = bound_capabilities
 
-        # ── 3. prompt purpose ─────────────────────────────────────────────────
-        settings = state.task.settings
-        purpose = settings.purpose if isinstance(settings, NormalTaskSettings) else "act"
-
-        async def _assemble():
-            # 这一轮暂存、还没落盘的对话记录（用户消息 / HITL 答复 / 答复回灌的工具结果，
-            # 见 `ingest_or_stage`）。LLM 开口之前这一轮要用的恰恰是它们，所以装配时叠加进
-            # 历史。**每次装配现取**：压缩前会先提交，那之后它们已经在 memory 里了。
-            staged = _staged_memory(state, ctx)
-            request = ContextRequest(
-                purpose=purpose,
-                scope=state.scope,
-                task=state.task,
-                agent=agent,
-                session=session,
-                resolved_model=state.resolved_model,
-                template=template,
-                bound_capabilities=bound_capabilities,
-                token_counter=ctx.llm.tokenizer.count,
-                extra={
-                    "staged_memory": staged,
-                },
-            )
-            inputs = await ctx.assembler.assemble(request)
-            prompt = await ctx.assembler.compile(
-                inputs, template=template, token_counter=request.token_counter,
-                reuse=True, trim=False)
-            return inputs, prompt
-
-        inputs, prompt = await _assemble()
+        # ── 2. token 估算与编译 ──────────────────────────────────────────────
+        token_estimate, has_baseline = await self._estimate_tokens(state, ctx)
+        prompt = await ctx.assembler.compile(
+            inputs, template=template, token_counter=request.token_counter,
+            reuse=True, trim=False)
         token_estimate = max(
             token_estimate, estimate_assembled_tokens(prompt, ctx.llm.tokenizer.count))
 
         # ── 5. Normal preparation can route to compact; post-compact preparation only rebuilds. ──
-        if not after_compact and await self._should_compact(state, ctx, token_estimate):
+        compact = not after_compact and await self._should_compact(state, ctx, token_estimate)
+        if compact:
             # **先提交再压缩**：压缩（L0.5 图片降级 / L1 / L3）只折 memory，够不着这一轮暂存
             # 的记录——带图的第一条消息、带图的答复就一张也降不了。提交让它们落盘、进入
             # 压缩的视野；代价是这一轮从此不可撤（LLM 开口前按暂停也不再丢弃）。
             await commit_round(state, ctx)
-            return StepOutcome(
-                next_step="compact", state_patch={"prompt_inputs": None},
-                next_step_options={"trigger": "prepare_budget", "token_estimate": token_estimate,
-                                   "force": False, "after": "prepare"},
-            )
 
         # GuidanceSource 已完成本轮所有可能的读取后，再消费一次性转向。这样 Prepare
         # 不需要知道 source 的收集函数，compact 后的第二次 assemble 也仍能看到同一 hint。
-        if purpose == "act" and isinstance(settings, NormalTaskSettings):
+        if not compact and purpose == "act" and isinstance(settings, NormalTaskSettings):
             state.task.next_step_hint = None
 
         # ── 6. 元信息补全：此处决定是否需要，commit 决定何时可以启动 ──
         # 未提交时只登记；若本轮已因压缩提前提交，则现在启动。每个 run 只启动一次。
         # 不在可撤销窗口内发模型请求，否则整轮撤销会丢弃它的事件并浪费调用。
-        if should_recognize_intent(state.task) and bound_capabilities:
+        if not compact and should_recognize_intent(state.task) and bound_capabilities:
             defer_until_commit(state, ctx)
+
+        pin_payload = {}
+        if cache is not None:
+            async with cache.publication_lock(state.task.id):
+                store = getattr(ctx, "event_store", None)
+                if store is not None:
+                    pin_payload["pin_snapshot_position"] = await store.committed_head(state.session.id)
+                pin_payload["capability_pins"] = cache.pin_snapshot(state.agent.id, state.task.id)
 
         # ── 7. 发事件 + 返回 ─────────────────────────────────────────────────
         return StepOutcome(
-            next_step="act",
-            state_patch={"prompt_inputs": inputs},
+            next_step="compact" if compact else "act",
+            state_patch={"prompt_inputs": None if compact else inputs},
+            next_step_options=({"trigger": "prepare_budget", "token_estimate": token_estimate,
+                                "force": False, "after": "prepare"} if compact else {}),
             events=[
                 make_event(state, EventType.CONTEXT_TOKENS_ESTIMATED, payload={
                     "estimated_tokens": token_estimate,
@@ -154,6 +147,7 @@ class PrepareStep(Step):
                 make_event(state, EventType.PREPARE_COMPLETED, payload={
                     "estimated_tokens": token_estimate,
                     "assembled_token_count": prompt.token_count,
+                    **pin_payload,
                 }),
             ],
         )

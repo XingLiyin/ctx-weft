@@ -11,11 +11,11 @@ request.bound_capabilities。purpose 模板负责用途过滤、分组、排版�
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
 from ctx_weft.core.events.provider_emitter import provider_call
+from ctx_weft.core.models.status import TERMINAL_TASK_STATUSES
 from ctx_weft.core.utils.ids import generate_id
 from ctx_weft.protocols.capability import (
     AgentCapability,
@@ -23,87 +23,28 @@ from ctx_weft.protocols.capability import (
     SkillCapability,
     ToolCapability,
 )
-from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.protocols.llm import LLMTool
 
 if TYPE_CHECKING:
     from ctx_weft.core.assembler.assembler import AssemblerDeps, ContextBlock, ContextRequest
 
 
-logger = logging.getLogger(__name__)
-
-
-def capability_ref(capability: Capability) -> dict[str, str]:
-    return {"provider": capability.provider, "id": capability.id}
-
-
-async def resolve_capabilities(refs: list[dict], deps: AssemblerDeps):
-    """Resolve fixed references through get(), never repeat relevance retrieval."""
-    provider_names = list(dict.fromkeys(ref["provider"] for ref in refs))
-
-    async def listed(name):
-        provider = deps.capability_provider_index.get(name)
-        if provider is None:
-            return {}, "Provider is not registered"
-        try:
-            if getattr(provider, "name", name) != name:
-                raise ValueError(f"Provider registration mismatch for {name!r}")
-            wanted = dict.fromkeys(ref["id"] for ref in refs if ref["provider"] == name)
-            with provider_call(deps.provider_ctx, provider):
-                caps = await provider.get(list(wanted), deps.provider_ctx)
-            found = {}
-            for cap in caps:
-                if cap.id in wanted:
-                    if cap.id in found:
-                        raise ValueError(f"Ambiguous capability {cap.id!r}")
-                    cap.validate_for(name)
-                    found[cap.id] = cap
-            return found, None
-        except PersistenceUnavailableError:
-            raise
-        except Exception as exc:
-            return {}, f"provider.get() failed: {exc}"
-
-    cache = getattr(deps, "capability_cache", None)
-    ctx = deps.provider_ctx
-    bound = {(c.provider, c.id): c for c in cache.available(ctx.agent_id, getattr(ctx, "task_id", ""))} \
-        if cache is not None and getattr(ctx, "agent_id", None) else {}
-    results = await asyncio.gather(*(listed(n) for n in provider_names))
-    listings = dict(zip(provider_names, results, strict=True))
-    resolved, errors = {}, []
-    seen = set()
-    for ref in refs:
-        name, cid = ref["provider"], ref["id"]
-        key = (name, cid)
-        if key in seen:
-            continue
-        seen.add(key)
-        capabilities, error = listings[name]
-        cap = capabilities.get(cid)
-        original = bound.get(key)
-        if cap is not None and original is not None and (
-                cap.binding_revision != original.binding_revision or cap.qualified_name != original.qualified_name):
-            cap, error = None, "Capability binding changed since selection"
-        if cap is not None:
-            resolved[key] = cap
-            continue
-        error = error or "Capability was not returned by provider.get()"
-        logger.warning("capability unavailable: provider=%s capability_id=%s: %s", name, cid, error)
-        errors.append({"provider": name, "id": cid, "error": error})
-    return resolved, errors
-
-
 async def provider_descriptions(names, deps):
     """Read descriptions in the same explicit context as capability discovery."""
     index = getattr(deps, "capability_provider_index", None) or {}
-    descriptions = {}
-    for name in dict.fromkeys(names):
-        provider = index.get(name)
-        if provider is not None:
-            with provider_call(deps.provider_ctx, provider):
-                info = await provider.describe(deps.provider_ctx)
-            descriptions[name] = info.description or ""
-    return descriptions
+    selected = {name: index[name] for name in dict.fromkeys(names) if name in index}
+
+    async def describe(provider):
+        with provider_call(deps.provider_ctx, provider):
+            info = await provider.describe(deps.provider_ctx)
+        return info.description or ""
+
+    results = await asyncio.gather(*(describe(provider) for provider in selected.values()),
+                                   return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return dict(zip(selected, results, strict=True))
 
 
 async def capability_blocks(refs, resolved, deps):
@@ -158,20 +99,67 @@ def build_llm_tools(caps: list[Capability], purpose: str, *, terminal_only: bool
 class CapabilitySource:
     name = "capability"
 
+    async def _recall(self, request: "ContextRequest", deps: "AssemblerDeps") -> list[Capability]:
+        from ctx_weft.core.capabilities.cache import forbidden_by_template
+        from ctx_weft.core.capabilities.control_tools import ControlCapabilityProvider
+        from ctx_weft.core.capabilities.recovery import restore_task_pin_references
+        from ctx_weft.core.capabilities.resolver import CapabilityResolver
+        from ctx_weft.core.capabilities.skill_executor import SkillExecutorCapabilityProvider
+
+        ctx = deps.provider_ctx
+        owners = deps.capability_provider_index
+        # One context per Prepare, shared by all members of a joint provider recall.
+        call_ctx = ctx.derive(extra=dict(ctx.extra))
+        bound = await CapabilityResolver().resolve(request.template, request.task, list(owners.values()), call_ctx)
+        builtin = {p.name for p in owners.values()
+                   if isinstance(p, (ControlCapabilityProvider, SkillExecutorCapabilityProvider))}
+        bound.sort(key=lambda cap: cap.provider not in builtin)
+
+        cache = deps.capability_cache
+        if cache is None:
+            return bound
+        agent_id, task_id = request.agent.id, request.task.id
+        forbidden = forbidden_by_template(request.template)
+        if getattr(request.task, "status", None) not in TERMINAL_TASK_STATUSES:
+            await restore_task_pin_references(request, deps)
+            async with cache.publication_lock(task_id):
+                if getattr(request.task, "status", None) not in TERMINAL_TASK_STATUSES:
+                    cache.pin(agent_id, task_id, bound, forbidden=forbidden, replace_binding=True)
+        visible = await cache.revalidate_pins(agent_id, task_id, ctx, owners=owners, forbidden=forbidden, selected=bound)
+        async with cache.publication_lock(task_id):
+            visible = cache.visible_pins(agent_id, task_id, visible, owners=owners, forbidden=forbidden)
+            if getattr(request.task, "status", None) not in TERMINAL_TASK_STATUSES:
+                cache.materialize_pins(task_id, visible)
+        return visible
+
     async def fetch(
         self,
         request: "ContextRequest",
         deps: "AssemblerDeps",
     ) -> AsyncIterator["ContextBlock"]:
         from ctx_weft.core.assembler.assembler import ContextBlock
+        from ctx_weft.core.capabilities.cache import forbidden_by_template, pin_identity
 
         cache = getattr(deps, "capability_cache", None)
-        if cache is None:
+        extra = getattr(request, "extra", {})
+        observe_refs = extra.get("observe_capability_refs") if request.purpose == "observe" else None
+        if getattr(request, "recall_capabilities", False):
+            capabilities = await self._recall(request, deps)
+            request.bound_capabilities = capabilities
+        elif cache is None or observe_refs is not None:
             capabilities = request.bound_capabilities
         else:
             agent_id = getattr(request.agent, "id", "") or request.scope.agent_id
             task_id = getattr(request.task, "id", "") or request.scope.task_id
-            capabilities = cache.available(agent_id, task_id)
+            forbidden = forbidden_by_template(getattr(request, "template", None))
+            if extra.get("use_bound_capabilities"):
+                capabilities = cache.visible_pins(agent_id, task_id, request.bound_capabilities,
+                                                   owners=deps.capability_provider_index, forbidden=forbidden)
+            else:
+                capabilities = cache.available(agent_id, task_id, forbidden=forbidden)
+        if observe_refs is not None:
+            capabilities = [cap for cap in capabilities if "observe" in cap.purposes
+                            and pin_identity(cap) in observe_refs]
 
         tools: list[ToolCapability] = []
         skills: list[SkillCapability] = []

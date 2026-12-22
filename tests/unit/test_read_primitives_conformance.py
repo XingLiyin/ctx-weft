@@ -99,6 +99,28 @@ async def test_last_of_type_is_none_when_absent(store) -> None:
     assert await store.read_last_of_type("s_other", EventType.MEMORY_COMPACTED) is None
 
 
+async def test_last_of_type_filters_task_origin_and_committed_cut(store):
+    from dataclasses import replace
+    from ctx_weft.protocols.events import EventOrigin
+
+    events = [
+        replace(_ev(1, EventType.LLM_PROMPT_SENT), origin=EventOrigin.LOOP_ACT),
+        replace(_ev(2, EventType.LLM_PROMPT_SENT), origin=EventOrigin.LOOP_OBSERVE),
+        replace(_ev(3, EventType.LLM_PROMPT_SENT), task_id="other", origin=EventOrigin.LOOP_ACT),
+        replace(_ev(4, EventType.LLM_PROMPT_SENT), origin=EventOrigin.LOOP_ACT, run_id="r2"),
+    ]
+    await store.append_batch(_SID, "pins", events)
+    got = await store.read_last_of_type(_SID, EventType.LLM_PROMPT_SENT, task_id="t1",
+                                       origin=EventOrigin.LOOP_ACT, through_position=3)
+    assert got.position == 1
+    got = await store.read_last_of_type(_SID, EventType.LLM_PROMPT_SENT, task_id="t1",
+                                       origin=EventOrigin.LOOP_ACT)
+    assert got.position == 4
+    got = await store.read_last_of_type(_SID, EventType.LLM_PROMPT_SENT, task_id="t1",
+                                       origin=EventOrigin.LOOP_ACT, run_id="r1")
+    assert got.position == 1
+
+
 @pytest.mark.asyncio
 async def test_related_task_filter_includes_cross_task_facts_and_respects_cut(store):
     from dataclasses import replace

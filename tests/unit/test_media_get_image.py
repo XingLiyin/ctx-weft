@@ -394,7 +394,7 @@ async def _invoke_via_gateway(mem, blobs, ref: str):
     provider = MediaCapabilityProvider(registry)
 
     cache = CapabilityCache()
-    cache.put("agt_1", [provider.capability()])
+    cache.pin("agt_1", "tsk_1", [provider.capability()])
     bus = InProcessEventBus()
     gw = CapabilityGateway(capability_cache=cache, capability_providers=[provider],
                            memory=mem, event_bus=bus)
@@ -446,15 +446,16 @@ async def test_gateway_unknown_ref_content_stays_a_plain_string() -> None:
     assert OTHER_REF in res.content
 
 
-async def test_gateway_without_blob_store_returns_text_only() -> None:
-    """未注册 MemoryBlobStore（registry 回落 NullMemoryBlobStore）→ 文本，不抛、不返图。"""
+async def test_gateway_without_blob_store_rejects_unavailable_tool() -> None:
+    """The exact Provider lookup rejects an unavailable media tool even if it was pinned."""
     mem = InMemoryMemoryProvider()
     await _seed(mem, [("user", [_ph()])])
 
     res = await _invoke_via_gateway(mem, None, REF)
 
+    assert res.is_error
     assert isinstance(res.content, str)
-    assert "no longer available" in res.content
+    assert "unknown tool" in res.content
 
 
 async def test_unknown_media_capability_is_an_error_not_a_crash() -> None:

@@ -336,7 +336,7 @@ def _gateway_env(provider, cap: ToolCapability, *, authorizers=None):
     service = HitlService(registry=registry, event_bus=bus,
                           reply_intake=ReplyIntake(_PassthroughNormalizer()))
     cache = CapabilityCache()
-    cache.put(_AGENT_ID, [cap])
+    cache.pin(_AGENT_ID, "tsk_1", [cap])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[provider],
         memory=InMemoryMemoryProvider(), event_bus=bus,

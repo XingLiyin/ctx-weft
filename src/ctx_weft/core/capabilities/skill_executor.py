@@ -206,6 +206,14 @@ class SkillExecutorCapabilityProvider(ToolCapabilityProvider):
             for cap, *_ in _SKILL_EXECUTOR_TOOLS.values()
         ]
 
+    async def retrieve(self, ctx: ProviderContext) -> list[Capability]:
+        return await self.list(ctx) if ctx.skill_name else []
+
+    async def get(self, index: str | list[str], ctx: ProviderContext) -> Capability | list[Capability] | None:
+        if not ctx.skill_name:
+            return None if isinstance(index, str) else []
+        return await super().get(index, ctx)
+
     def invoke(
         self,
         capability: ToolCapability,

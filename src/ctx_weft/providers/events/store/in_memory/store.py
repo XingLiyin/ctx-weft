@@ -244,23 +244,29 @@ class InMemoryEventStore(EventStore):
     @overload
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: None = None,
     ) -> StoredEvent | None: ...
 
     @overload
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: EventReadProjection,
     ) -> ProjectedStoredEvent | None: ...
 
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: EventReadProjection | None = None,
     ) -> StoredEvent | ProjectedStoredEvent | None:
         """取该会话最后一条指定类型的事件（position 最大）。只读一条。"""
         want = str(type_)
         for se in reversed(self._stored.get(session_id, [])):
-            if se.event.type == want:
+            if (se.event.type == want and (not task_id or se.event.task_id == task_id)
+                    and (not origin or se.event.origin == origin)
+                    and (not run_id or se.event.run_id == run_id)
+                    and (through_position is None or se.position <= through_position)):
                 return project_stored_event(se, projection) if projection is not None else self._copy_record(se)
         return None
 

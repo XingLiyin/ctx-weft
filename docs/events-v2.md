@@ -401,7 +401,7 @@ SM 的输入只有四类，全部来自 TaskManager，每一类都是一个独�
 
 | 事件 | 存量名 | payload | 含义 · 状态效果 |
 |---|---|---|---|
-| `PromptAssembled` | `PrepareCompleted` | `estimated_tokens` `assembled_token_count` | 本轮 prompt 装配完成的 token 数 → `view.assembled_prompt_tokens`。阶段标记职责已由 `StepCompleted(origin=loop.prepare)` 接走，它现在纯粹是这个数的载体 |
+| `PromptAssembled` | `PrepareCompleted` | `estimated_tokens` `assembled_token_count` `capability_pins` `pin_snapshot_position` | 记录本轮装配的 token 数和完整 Task pin 快照（含能力用途及暂时不可用的已接纳引用），转入 Compact 时同样记录；Actor 冷恢复与 LLMPromptSent 快照按提交位置取较新者；Observe 按原请求切面引用该快照并应用本次观察自己接纳的 pin |
 
 ### 2.7 Act · 1
 
@@ -583,7 +583,7 @@ TM 区分前两者靠的是 **task 状态**，那本来就是它自己的领域�
 | 事件 | payload | 含义 |
 |---|---|---|
 | `LLMRequestStarted` | `request_id` `model` `llm_account` `turn` | 本轮 LLM 调用开始 |
-| `LLMPromptSent` | `request_id` `turn` `tool_names` `llm_config` 加结构化 prompt 装配输入或兼容预览字段 | 记录 prompt 诊断输入及应用输出预算后交给 adapter 的调用配置 |
+| `LLMPromptSent` | `request_id` `turn` `tool_names` `llm_config` 加结构化 prompt 装配输入或兼容预览字段；Actor 请求另含 `task_pins` 和 `pin_snapshot_position`，Observe 请求另含 `observe_id` | 记录 prompt 诊断输入、应用输出预算后交给 adapter 的调用配置以及 Task pin 恢复基线；旧 Prepare 缺少能力快照时可按 Observe 身份恢复已记录的能力引用 |
 | `LLMTokenStreamed` ⚡ | `request_id` `delta` | 正文 token delta |
 | `LLMReasoningStreamed` ⚡ | `request_id` `delta` | extended thinking delta |
 | `LLMResponseFinished` | `request_id` `memory_id?` `content` `reasoning` `tool_calls:[{id,name,arguments}]` `usage` `llm_model` `llm_account` `finish_reason` `turn?` | 正常完成承载本轮完整结果；Act/Observe/Compact 暂停/取消且已有用量时，`finish_reason=paused/cancelled` 仅保留用量，正文、思考与工具声明为空，不带 `memory_id`。RecognizeIntent 的收尾事件省略 `turn`，中断时可携带部分结果。Act 正常完成的 `memory_id` 指向 assistant 回合记录；不直接保存消息的调用及旧事件可缺省 |
@@ -622,13 +622,16 @@ TM 区分前两者靠的是 **task 状态**，那本来就是它自己的领域�
 
 ⚡ = TRANSIENT，不持久化。
 
-### 3.7 Capability · 3
+### 3.7 Capability · 4
 
 | 事件 | payload | 含义 |
 |---|---|---|
 | `CapabilityInvoked` | `invocation_id` `capability_name` `capability_id` `arguments`（已脱敏） `tool_call_id` | 工具开始执行 |
 | `CapabilityProgress` | `invocation_id` `kind` `data`（截 500） | 执行中的进度事件 |
+| `CapabilityPinned` | `invocation_id` `tool_call_id` `atomic` `capabilities`（已接纳的能力引用） | Gateway 确认并持久提交本批 pin，随后更新 Task pin 并向 Provider 返回 accepted_ids |
 | `CapabilityFinished` | `invocation_id` `capability_name` `arguments` `outcome`（`success`/`error`） `result`（截 8000） `result_length` `tool_call_id` | 工具结束。**失败也走这条**（`outcome=error`），没有独立的失败事件 |
+
+`CapabilityPinned` 在 required 模式走 `emit_batch` / CommitGate。每批 pin 的事件、会话提交位置及幂等批次账在同一 SQL 事务内提交，提交确认之后才应用 Task pin。数据库回执丢失时按原事件 ID 重试同一批次。该提交发生于 Provider 继续消费之前，早于工具结果提交。恢复确认期间任务若已终结，持久事实保留，终态 Task 的 pin 缓存不再填充。
 
 ### 3.8 Act · 2
 

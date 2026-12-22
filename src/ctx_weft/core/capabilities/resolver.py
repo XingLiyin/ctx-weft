@@ -1,7 +1,4 @@
-"""CapabilityResolver：每次 PrepareStep 执行时调用，根据 template + task 解析 capability。
-
-注：ControlCapabilityProvider 和 SkillExecutorCapabilityProvider 由 PrepareStep 直接召回，
-不会出现在传入的 providers 列表中。
+"""CapabilityResolver：从 Provider 召回能力，以及精确解析已保存的能力引用。
 
 三阶段流程：
   1. required  — 强制加载 CapabilityRef.mode="required" 的 capability（按 Provider 批量 get）
@@ -11,9 +8,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from ctx_weft.core.capabilities.cache import CapabilityCache, matches_pin_reference
 from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.protocols.capability import Capability, CapabilityProvider
@@ -26,44 +26,37 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def capability_ref(capability: Capability) -> dict[str, str]:
+    return {"provider": capability.provider, "id": capability.id}
+
+
 class CapabilityResolver:
 
     async def resolve(
         self,
-        template: AgentTemplate,
+        template: AgentTemplate | None,
         task: Task,
         providers: list[CapabilityProvider],
         ctx: ProviderContext,
-        already_bound: "set[str] | None" = None,
     ) -> list[Capability]:
         """三阶段解析：required → retrieve → 去 forbidden。"""
-        refs_by_id = {ref.capability_id: ref for ref in template.capability_refs}
+        refs = getattr(template, "capability_refs", ())
+        refs_by_id = {ref.capability_id: ref for ref in refs}
         forbidden_ids = {
             ref.capability_id
-            for ref in template.capability_refs
+            for ref in refs
             if ref.mode == "forbidden"
         }
 
         # ── 1. 加载 required capability ──────────────────────────────────────
         required = list(dict.fromkeys(
-            ref.capability_id for ref in template.capability_refs
-            if ref.mode == "required" and ref.capability_id not in (already_bound or ())
+            ref.capability_id for ref in refs if ref.mode == "required"
         ))
         required_caps = await self._required(required, providers, ctx, template.id) if required else []
 
         # ── 2. 用 ctx 召回相关 capability ────────────────────────────────────
         retrieved: list[Capability] = []
-        for provider in providers:
-            try:
-                with provider_call(ctx, provider):
-                    candidates = await provider.retrieve(ctx)
-            except PersistenceUnavailableError:
-                raise
-            except Exception:
-                logger.exception(
-                    "CapabilityResolver: provider '%s'.retrieve() failed", provider.name
-                )
-                continue
+        for provider, candidates in await self._provider_results(providers, ctx, "retrieve"):
             for cap in candidates:
                 cap.validate_for(provider.name)
                 retrieved.append(cap)
@@ -87,18 +80,65 @@ class CapabilityResolver:
 
         return bound
 
+    @staticmethod
+    async def resolve_refs(
+        refs: list[dict], *, providers: Mapping[str, CapabilityProvider], ctx: ProviderContext,
+        cache: CapabilityCache | None = None,
+    ):
+        """Resolve fixed references through get(), never repeat relevance retrieval."""
+        provider_names = list(dict.fromkeys(ref["provider"] for ref in refs))
+
+        async def listed(name):
+            provider = providers.get(name)
+            if provider is None:
+                return {}, "Provider is not registered"
+            try:
+                if getattr(provider, "name", name) != name:
+                    raise ValueError(f"Provider registration mismatch for {name!r}")
+                wanted = dict.fromkeys(ref["id"] for ref in refs if ref["provider"] == name)
+                with provider_call(ctx, provider):
+                    caps = await provider.get(list(wanted), ctx)
+                found = {}
+                for cap in caps:
+                    if cap.id in wanted:
+                        if cap.id in found:
+                            raise ValueError(f"Ambiguous capability {cap.id!r}")
+                        cap.validate_for(name)
+                        found[cap.id] = cap
+                return found, None
+            except PersistenceUnavailableError:
+                raise
+            except Exception as exc:
+                return {}, f"provider.get() failed: {exc}"
+
+        bound = cache.references(getattr(ctx, "task_id", "")) if isinstance(cache, CapabilityCache) else {}
+        results = await asyncio.gather(*(listed(n) for n in provider_names))
+        listings = dict(zip(provider_names, results, strict=True))
+        resolved, errors = {}, []
+        seen = set()
+        for ref in refs:
+            name, cid = ref["provider"], ref["id"]
+            key = (name, cid)
+            if key in seen:
+                continue
+            seen.add(key)
+            capabilities, error = listings[name]
+            cap = capabilities.get(cid)
+            original = bound.get(key)
+            if cap is not None and original is not None and not matches_pin_reference(original, cap):
+                cap, error = None, "Capability binding changed since selection"
+            if cap is not None:
+                resolved[key] = cap
+                continue
+            error = error or "Capability was not returned by provider.get()"
+            logger.warning("capability unavailable: provider=%s capability_id=%s: %s", name, cid, error)
+            errors.append({"provider": name, "id": cid, "error": error})
+        return resolved, errors
+
     async def _required(self, ids, providers, ctx, template_id) -> list[Capability]:
         # Provider names need not be prefixes of their IDs. Check every owner once.
         matches = dict.fromkeys(ids)
-        for provider in providers:
-            try:
-                with provider_call(ctx, provider):
-                    caps = await provider.get(ids, ctx)
-            except PersistenceUnavailableError:
-                raise
-            except Exception:
-                logger.exception("CapabilityResolver: provider '%s'.get() failed", provider.name)
-                continue
+        for provider, caps in await self._provider_results(providers, ctx, "get", ids):
             for cap in caps:
                 for key in dict.fromkeys((cap.id, *cap.template_aliases)):
                     if key not in matches:
@@ -116,3 +156,22 @@ class CapabilityResolver:
             else:
                 result[cap.id] = cap
         return list(result.values())
+
+    @staticmethod
+    async def _provider_results(providers, ctx, operation, *args):
+        """Run one call per provider using the shared resolution context and order."""
+        async def read(provider):
+            try:
+                with provider_call(ctx, provider):
+                    return await getattr(provider, operation)(*args, ctx)
+            except PersistenceUnavailableError:
+                raise
+            except Exception:
+                logger.exception("CapabilityResolver: provider '%s'.%s() failed", provider.name, operation)
+                return []
+
+        results = await asyncio.gather(*(read(provider) for provider in providers), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return zip(providers, results, strict=True)

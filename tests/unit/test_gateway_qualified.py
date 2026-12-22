@@ -66,7 +66,7 @@ def _state_ctx():
 
 def _gw(provider, mem):
     cache = CapabilityCache()
-    cache.put("agt_1", [provider._cap()])
+    cache.pin("agt_1", "tsk_1", [provider._cap()])
     return CapabilityGateway(
         capability_cache=cache, capability_providers=[provider],
         memory=mem, event_bus=InProcessEventBus(),
@@ -79,6 +79,58 @@ async def test_resolves_qualified_and_dispatches_by_cap_id() -> None:
     res = await _gw(p, mem).invoke("mcp__a__search", {"q": "x"}, state, ctx)
     assert res.is_error is False
     assert p.invoked_with.id == "mcp:a:search"  # execution dispatched by cap.id
+
+
+async def test_gateway_checks_tool_purpose():
+    from dataclasses import replace
+    from ctx_weft.protocols.events import EventOrigin
+
+    class ObserveOnly(_Echo):
+        def _cap(self):
+            return replace(super()._cap(), purposes=["observe"])
+
+    p = ObserveOnly()
+    mem, state, ctx = _state_ctx()
+    gateway = _gw(p, mem)
+    state.origin = EventOrigin.LOOP_ACT
+    result = await gateway.invoke("mcp__a__search", {}, state, ctx)
+    assert result.is_error
+    assert p.invoked_with is None
+    state.origin = EventOrigin.LOOP_BACKGROUND_OBSERVE
+    result = await gateway.invoke("mcp__a__search", {}, state, ctx)
+    assert not result.is_error
+    assert p.invoked_with == p._cap()
+
+
+async def test_gateway_gets_only_invoked_tool_even_in_atomic_pin_batch():
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from ctx_weft.core.registry import ProviderRegistry
+    from ctx_weft.protocols.events import EventOrigin
+
+    class Other(_Echo):
+        name = "mcp:b"
+
+        def _cap(self):
+            return replace(super()._cap(), provider=self.name, id="mcp:b:search", qualified_name="mcp__b__search")
+
+    p, unrelated = _Echo(), Other()
+    p.get = AsyncMock(wraps=p.get)
+    unrelated.get = AsyncMock(side_effect=AssertionError("Unrelated provider must not be queried"))
+    mem, state, ctx = _state_ctx()
+    state.origin = EventOrigin.LOOP_ACT
+    registry = ProviderRegistry()
+    registry.register_capability(p)
+    registry.register_capability(unrelated)
+    resolved = await registry.resolve(ctx.provider_ctx)
+    cache = CapabilityCache()
+    cache.pin(state.agent.id, state.task.id, [p._cap(), unrelated._cap()], atomic=True)
+    gw = CapabilityGateway(capability_cache=cache, capability_providers=resolved.providers,
+                           resolved=resolved, memory=mem, event_bus=ctx.event_bus)
+    result = await gw.invoke("mcp__a__search", {}, state, ctx)
+    assert not result.is_error and p.invoked_with == p._cap()
+    p.get.assert_awaited_once_with("mcp:a:search", ctx.provider_ctx)
+    unrelated.get.assert_not_awaited()
 
 
 async def test_bare_name_does_not_resolve() -> None:
@@ -98,18 +150,13 @@ def test_classification_sets_are_qualified() -> None:
     assert "delegate_task" not in DISPATCH_TOOLS  # bare no longer matches
 
 
-async def test_control_tool_resolves_from_global_region_when_agent_uncached() -> None:
-    """Control tools live in the cache's session-global region (register_global), so the gateway
-    resolves them even when the per-agent snapshot is empty — e.g. a fire-and-forget background
-    observe invoking report_observation AFTER its run ended and the per-agent cache was evicted.
-    """
+async def test_control_tool_resolves_from_task_pins() -> None:
     from ctx_weft.core.capabilities.control_tools import ControlCapabilityProvider
 
     mem, state, ctx = _state_ctx()
     provider = ControlCapabilityProvider()
     cache = CapabilityCache()
-    cache.register_global(await provider.list(ctx.provider_ctx))  # session 全局区
-    # 不 put(agent_1) —— 模拟 per-agent 快照被 evict 后为空
+    cache.pin(state.agent.id, state.task.id, await provider.list(ctx.provider_ctx))
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[provider],
         memory=mem, event_bus=InProcessEventBus(),
@@ -118,7 +165,7 @@ async def test_control_tool_resolves_from_global_region_when_agent_uncached() ->
         "control__report_observation",
         {"task_status": "success", "act_recap": "段总结X"}, state, ctx,
     )
-    assert res.is_error is False, f"expected resolved via global region, got: {res.content}"
+    assert res.is_error is False, f"expected resolved via task pins, got: {res.content}"
     assert res.metadata["observer_act_recap"] == "段总结X"
 
 
@@ -132,7 +179,7 @@ async def test_observer_report_silent_no_task_ingest() -> None:
     mem, state, ctx = _state_ctx()
     provider = ControlCapabilityProvider()
     cache = CapabilityCache()
-    cache.register_global(await provider.list(ctx.provider_ctx))
+    cache.pin(state.agent.id, state.task.id, await provider.list(ctx.provider_ctx))
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[provider],
         memory=mem, event_bus=InProcessEventBus(),
@@ -154,8 +201,7 @@ async def test_observer_report_silent_no_task_ingest() -> None:
 
 
 async def test_non_control_tool_still_unknown_when_uncached() -> None:
-    """The global fallback is control-tools-only: a non-control (skill/mcp) tool that is NOT
-    in the per-agent cache must still be unknown (no per-agent gating bypass)."""
+    """A registered provider does not grant a tool until the task pins it."""
     p = _Echo()
     mem, state, ctx = _state_ctx()
     cache = CapabilityCache()  # empty — provider exists but agent not bound to it

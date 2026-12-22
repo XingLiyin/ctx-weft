@@ -847,7 +847,7 @@ class CtxWeftRuntime:
             for manager in managers.values():
                 tasks.update(manager.owned_executions())
             for registry in self._step_executions.values():
-                tasks.update(registry.tasks.values())
+                tasks.update(execution.task for execution in registry.tasks.values())
             tasks = {task for task in tasks if not task.done()}
             if not tasks:
                 break
@@ -2381,8 +2381,8 @@ class CtxWeftRuntime:
             on_session_done=_on_done,
             on_session_idle=_on_idle,
             # task 落终态 → 两件事，见 `_on_task_terminal`。挂在终态而非 run 收尾，因为同一个
-            # task 可以跑多个 run（retry/resume）：pin 要跨得过重试（run 收尾的 evict 已明确
-            # 不碰 pin 区，见 CapabilityCache.evict），HITL 决定同理——重试时它还要用。
+            # task 可以跑多个 run（retry/resume）：pin 跨重试保留，后台执行退出后才清理。
+            # HITL 决定同理——重试时它还要用。
             on_task_terminal=lambda tid, sid=session.id, tenant=session.tenant_id: self._on_task_terminal(sid, tid, tenant),
         ))
 
@@ -2394,7 +2394,7 @@ class CtxWeftRuntime:
     async def _on_task_terminal(self, session_id: str, task_id: str, tenant_id: str) -> None:
         """`on_task_terminal` 钩子：task 落终态时回收挂在它身上的东西。
 
-        1. 清掉该 task 运行期 pin 进来的能力（`CapabilityCache`）。
+        1. 清掉该 task 运行期 pin 进来的能力（有后台执行时延迟到退出）。
         2. 给它名下**已终局却再也不会被消费**的 HITL 决定盖 `HitlClosed`。
 
         第 2 条是那套「了结」机制里最通用的退役判据：终态 task 不会再跑，
@@ -2409,8 +2409,10 @@ class CtxWeftRuntime:
         best-effort：钩子在 `TaskManager.on_task_finished` 里已被 try/except 包住，这里不再
         自己吞——盖章本身也不抛（见 `HitlService.close`）。
         """
-        self._capability_cache.for_context(ProviderContext(
-            session_id=session_id, tenant_id=tenant_id)).clear_pins(task_id)
+        registry = self._step_executions.get(session_id)
+        if registry is None or not registry.has_running_steps(task_id):
+            self._capability_cache.for_context(ProviderContext(
+                session_id=session_id, tenant_id=tenant_id)).clear_pins(task_id)
         await self.hitl.close_resolved(session_id, task_id=task_id)
 
     def _memory_settled(self, session_id: str) -> bool:
@@ -3335,6 +3337,7 @@ class CtxWeftRuntime:
                 recovery_info = {**payload, **recovery_info, "request_event_id": request.event.id}
                 recap_extra = await self._restore_observe_outputs(
                     session.id, context_task, recovery_info, request=request)
+                recap_extra["observe_request_position"] = request.position
             recap_extra["observe_context_task"] = context_task
             lm = self._agent_lifecycle_manager
             # 水合，不新建：这是重跑一个已存在 agent 打断的段 recap。register_session
@@ -3368,9 +3371,8 @@ class CtxWeftRuntime:
                 # 事件 origin 都会是空串。
                 origin=EventOrigin.LOOP_BACKGROUND_OBSERVE,
             )
-            # A restarted observer has no preceding PrepareStep to bind its tools.
-            from ctx_weft.core.loop.steps._capabilities import resolve_and_bind
-            state.extra["bound_capabilities"] = await resolve_and_bind(state, loop_ctx)
+            # Restore exact Prepare pins only if the observation needs another model call.
+            state.extra["observe_restore_pins"] = True
             info = dict(recovery_info or {})
             mechanical = bool(info.get("verdict"))
             settled = info.get("settled") or info.get("abandoned") or task.status == "CANCELED"
@@ -3391,8 +3393,10 @@ class CtxWeftRuntime:
                         lambda: self._resume_observe_finalization(state, loop_ctx, info, foreground=True))
                 else:
                     launched = self._spawn(self._resume_observe_finalization(state, loop_ctx, info))
-                loop_ctx.steps.executions.register(state.run_id, task.id, "observe", launched,
-                    agent_id=agent_id, observe_id=info.get("observe_id", ""))
+                executions = loop_ctx.steps.executions
+                executions.register(state.run_id, task.id, "observe", launched,
+                    agent_id=agent_id, observe_id=info.get("observe_id", ""),
+                    on_complete=lambda: executions.clear_terminal_pins(loop_ctx.capability_cache, task))
                 task_manager.track_background(launched)
             else:
                 launched = await loop_ctx.steps.start_durable(
@@ -5668,6 +5672,7 @@ class CtxWeftRuntime:
             provider_ctx=provider_ctx,
             capability_cache=self._capability_cache.for_context(provider_ctx),
             task_manager=task_manager,
+            event_store=self.event_store,
             capability_provider_index=resolved.by_name if resolved is not None else {
                 p.name: p for p in self.providers.get_capability_providers()
             },
@@ -5700,6 +5705,7 @@ class CtxWeftRuntime:
             memory=memory,
             event_bus=self._event_bus,
             resolved=resolved,
+            execution_registry=self._step_executions.setdefault(provider_ctx.session_id, ExecutionRegistry()),
             provider_authorizers=resolved.authorizers if resolved else self.providers.get_capability_authorizers(),
             rerun_authorizers=resolved.rerun_authorizers if resolved else self.providers.get_capability_rerun_authorizers(),
             spill_sink=self._spill_sink,
@@ -5993,8 +5999,6 @@ class CtxWeftRuntime:
                     "error_message": str(exc),
                 }, origin=EventOrigin.RUNTIME))
         finally:
-            if loop_ctx.capability_cache is not None:
-                loop_ctx.capability_cache.evict(agent.id)
             canceled_event = None
             # RunCanceled describes the execution, not the task's terminal outcome.
             # Existing terminal tasks are sticky. A pending threshold failure is

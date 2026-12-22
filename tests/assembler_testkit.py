@@ -12,6 +12,28 @@ from ctx_weft.core.assembler.context import PromptContext
 from ctx_weft.protocols.capability import CapabilityProvider
 
 
+async def recall_task_capabilities(state, ctx):
+    """Exercise Prepare's capability Source with an existing step fixture."""
+    from ctx_weft.core.assembler.assembler import AssemblerDeps
+    from ctx_weft.core.assembler.sources.capability import CapabilitySource
+    from ctx_weft.protocols import MemoryAddress
+
+    pctx = ctx.provider_ctx
+    request = SimpleNamespace(
+        task=state.task, agent=state.agent, template=state.extra.get("template"),
+        scope=getattr(state, "scope", MemoryAddress(session_id=pctx.session_id,
+                          task_id=state.task.id, agent_id=state.agent.id)),
+        purpose="act", recall_capabilities=True, bound_capabilities=[], extra={},
+    )
+    deps = AssemblerDeps(memory=getattr(ctx, "memory", None), knowledge_providers=[],
+                         provider_ctx=pctx, capability_cache=getattr(ctx, "capability_cache", None),
+                         capability_provider_index={p.name: p for p in ctx.capability_providers},
+                         event_store=getattr(ctx, "event_store", None))
+    async for _ in CapabilitySource().fetch(request, deps):
+        pass
+    return request.bound_capabilities
+
+
 class ListedCapabilities(CapabilityProvider):
     def __init__(self, capabilities, *, description="", definitions=None):
         self.capabilities = capabilities

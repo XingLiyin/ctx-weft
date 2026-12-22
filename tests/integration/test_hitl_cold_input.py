@@ -77,7 +77,7 @@ async def test_cold_input_reconcile_writes_tool_result() -> None:
         description="Pause execution and request input or approval from a human.",
     )
     cache = CapabilityCache()
-    cache.put(agent_id, [cap])
+    cache.pin(agent_id, task_id, [cap])
 
     # ── HITL subsystem refilled from a restart: the decision is already on record ──
     # This is exactly what `rebuild_hitl` produces after a crash — a decision keyed by
@@ -108,8 +108,7 @@ async def test_cold_input_reconcile_writes_tool_result() -> None:
     )
 
     # ── LoopState + LoopContext ──────────────────────────────────────────────────
-    # template 必须在 extra：reconcile 现会先 resolve_and_bind（spec/07 §6 修复）——control provider
-    # 据此把 ask_user 等控制工具绑入 cache,gateway.invoke 才找得到。
+    # template 随执行状态传递，Reconcile 恢复工具时使用当前模板策略。
     from tests.integration.test_minimal_loop import make_echo_template
 
     scope = MemoryAddress(session_id=session_id, task_id=task_id, agent_id=agent_id)

@@ -138,28 +138,27 @@ async def test_atomic_group_revalidated_without_losing_independent_pin():
     assert resolved.providers is ctx.capability_providers
     cache.pin("a", "t", [a, b], atomic=True)
     cache.pin("a", "t", [b, c], atomic=True)
-    cache.put("a", [])
-    await cache.revalidate_pins("a", "t", ctx, owners=resolved.by_name)
-    assert cache.available("a", "t") == [b, c]
+    assert await cache.revalidate_pins("a", "t", ctx, owners=resolved.by_name) == [b, c]
+    assert cache.available("a", "t") == [a, b, c]
     assert cache.available("a", "other") == []
-    await cache.revalidate_pins("a", "t", ctx, owners=resolved.by_name, forbidden={b.id})
-    assert not cache.available("a", "t")
+    assert not await cache.revalidate_pins("a", "t", ctx, owners=resolved.by_name, forbidden={b.id})
+    assert cache.available("a", "t") == [a, b, c]
     cache.pin("a", "t", [c])
     registry.deregister_capability(p.name)
     empty = await registry.resolve(ctx)
     assert ctx.capability_providers == ()
-    await cache.revalidate_pins("a", "t", ctx, owners=empty.by_name)
-    assert not cache.available("a", "t")
+    assert not await cache.revalidate_pins("a", "t", ctx, owners=empty.by_name)
+    assert cache.available("a", "t") == [a, b, c]
 
 
 @pytest.mark.parametrize("grouped", [False, True])
 async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only_tools(grouped):
+    from unittest.mock import AsyncMock
     from ctx_weft.protocols import CapabilityGroup
     from ctx_weft.core.assembler.assembler import AssemblerDeps, ContextAssembler
     from ctx_weft.core.assembler.sources.capability import CapabilitySource
     from ctx_weft.core.loop.capability_gateway import CapabilityGateway
     from ctx_weft.core.loop.llm_gateway import build_llm_request
-    from ctx_weft.core.loop.steps._capabilities import resolve_and_bind
     from ctx_weft.protocols.capability import CapabilityEvent, CapabilityProviderInfo
     from ctx_weft.providers.llm.tokenizer import HeuristicTokenizer
     from tests.unit.test_assembled_prompt_live_tools import _req
@@ -204,8 +203,11 @@ async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only
         calls.append(ctx.task_id)
         return ProviderSet((ToolRegistration(candidate),))
 
+    finder = Find()
+    finder.get = AsyncMock(wraps=finder.get)
+    candidate.get = AsyncMock(wraps=candidate.get)
     registry = ProviderRegistry()
-    registry.register_capability(Find())
+    registry.register_capability(finder)
     registry.register_resolver(resolver(resolve))
     memory, state, ctx = _state_ctx()
     result = await registry.resolve(ctx.provider_ctx)
@@ -219,21 +221,31 @@ async def test_two_prepares_share_membership_but_not_recall_and_pin_changes_only
                                 memory=memory, event_bus=ctx.event_bus, resolved=result)
 
     async def prepare():
-        state.extra["template"] = SimpleNamespace(id="t", capability_refs=[])
-        await resolve_and_bind(state, ctx)
-        state.extra.pop("template")
-        return await ctx.assembler.assemble(_req("act"))
+        request = _req("act")
+        request.template = SimpleNamespace(id="", capability_refs=[])
+        request.recall_capabilities = True
+        return await ctx.assembler.assemble(request)
 
     base = await prepare()
+    await ctx.assembler.compile(base, reuse=True, trim=False)
     first = await build_llm_request(ctx, state, base)
     assert [t.name for t in first.tools] == ["kb__find"]
+    finder.get.assert_not_awaited()
+    candidate.get.assert_not_awaited()
     found = await gateway.invoke("kb__find", {}, state, ctx)
     assert not found.is_error and found.content == "mcp:a:search"
+    assert [call.args[0] for call in finder.get.await_args_list] == ["kb:find"]
+    assert [call.args[0] for call in candidate.get.await_args_list] == [["mcp:a:search"]]
     second = await build_llm_request(ctx, state, base, turn=2)
     assert {t.name for t in second.tools} == {"kb__find", "mcp__a__search"}
     assert first.system == second.system and first.messages == second.messages
     assert "Inventory instructions" not in str(second.messages) + second.system
-    third = await build_llm_request(ctx, state, await prepare(), turn=3)
+    assert finder.get.await_count == candidate.get.await_count == 1
+    third_base = await prepare()
+    await ctx.assembler.compile(third_base, reuse=True, trim=False)
+    third = await build_llm_request(ctx, state, third_base, turn=3)
+    assert finder.get.await_count == 1
+    assert [call.args[0] for call in candidate.get.await_args_list] == [["mcp:a:search"], ["mcp:a:search"]]
     assert "Inventory instructions" in str(third.messages) + third.system
     assert [t.name for t in third.tools].count("mcp__a__search") == 1
     assert calls == [state.task.id] and recalls == [state.task.id] * 2

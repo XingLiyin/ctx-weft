@@ -263,7 +263,7 @@ async def test_stopped_real_task_can_recover_after_budget_exhaustion_without_too
 async def test_exhausted_recovery_distinguishes_never_started_from_interrupted_idempotent_tool(kind):
     rt, gateway, store, tool, state, ctx = harness(storage_recovery_max_attempts=1)
     cap = replace(tool._cap(), recovery_policy="idempotent")
-    gateway._cache.put("a1", [cap])
+    gateway._cache.pin("a1", "t1", [cap])
     original = store.append_batch
     down = True
 

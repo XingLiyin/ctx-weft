@@ -82,6 +82,9 @@ class PromptContext:
         self._compiled_base = None
         # Raw Source values support standalone builders; never serialized.
         self._capability_blocks: list[dict] = []
+        self._capability_values = {}
+        self._capability_owner = None
+        self._capability_scope = None
         self._skill_definition: dict | None = None
 
     @classmethod
@@ -136,9 +139,10 @@ class PromptContext:
                     item["record"] = json_value(value)
             self.memory_blocks.append(item)
         elif block.kind == "capabilities":
-            from ctx_weft.core.assembler.sources.capability import capability_ref
+            from ctx_weft.core.capabilities.resolver import capability_ref
 
             self.capabilities.append(capability_ref(value))
+            self._capability_values[(value.provider, value.id)] = deepcopy(value)
             item["definition"] = json_value(value)
             self._capability_blocks.append(item)
         elif block.kind == "directive":

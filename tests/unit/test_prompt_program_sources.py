@@ -208,7 +208,7 @@ async def test_tools_follow_capabilities_pinned_after_assembly() -> None:
         purposes=["act"],
     )
     cache = CapabilityCache()
-    cache.put("agent-1", [initial])
+    cache.pin("agent-1", "task-1", [initial])
     request = ContextRequest(resolved_model=model_snapshot(20000, 0),
         purpose="act",
         scope=SimpleNamespace(

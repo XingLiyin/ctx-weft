@@ -69,6 +69,36 @@ async def test_skill_executor_requires_a_matching_gateway_binding():
     assert await executor._resolve_skill(ctx.skill_name, ctx) == (provider, "pdf")
 
 
+async def test_recovery_resolves_assigned_skill_from_original_capability_references():
+    from ctx_weft.core.capabilities.cache import CapabilityCache
+    from ctx_weft.core.loop.capability_gateway import CapabilityGateway
+    from tests.unit.test_gateway_qualified import _state_ctx
+
+    provider = _FakeSkillProvider()
+    skill = SkillCapability(provider=provider.name, id="local_skill:stable-id", name="pdf",
+                            qualified_name="local_skill__pdf", version="1.0")
+    provider.list = AsyncMock(return_value=[skill])
+    provider.retrieve = AsyncMock(side_effect=AssertionError("Reconcile must not retrieve"))
+    executor = SkillExecutorCapabilityProvider(_Registry([provider]))
+    memory, state, ctx = _state_ctx()
+    ctx.provider_ctx.skill_name = skill.qualified_name
+    cache = CapabilityCache()
+    gateway = CapabilityGateway(cache, [executor, provider], memory, ctx.event_bus)
+    recovery_prompt = {
+        "tool_names": ["skill_executor__exec_script"],
+        "tools": [{"provider": executor.name, "id": "skill_executor:exec_script"}],
+        "capabilities": [{"provider": provider.name, "id": skill.id}],
+        "skill_name": skill.qualified_name,
+    }
+    result = await gateway.invoke("skill_executor__exec_script", {"command": "echo 1"}, state, ctx,
+                                  reentry=True, recovery_prompt=recovery_prompt)
+    assert not result.is_error and provider.exec_called_with[:2] == ("pdf", "echo 1")
+    actual_ctx = provider.exec_called_with[2]
+    assert actual_ctx.extra["_bound_skill"] == (provider.name, skill.id, skill.name, skill.version)
+    assert {cap.id for cap in cache.available(state.agent.id, state.task.id)} == {"skill_executor:exec_script", skill.id}
+    provider.retrieve.assert_not_called()
+
+
 async def test_dispatch_routes_by_qualified_and_passes_bare_name() -> None:
     skill_provider = _FakeSkillProvider()
     executor = SkillExecutorCapabilityProvider(_Registry([skill_provider]))

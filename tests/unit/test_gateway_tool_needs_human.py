@@ -168,7 +168,7 @@ def _make_gateway(tool_provider, timeout_sec=None):
     )
     waiter = HitlWaiter(registry, timeout_sec=timeout_sec)
     cache = CapabilityCache()
-    cache.put(_AGENT_ID, [_CAPS_BY_PROVIDER[type(tool_provider)]])
+    cache.pin(_AGENT_ID, "tsk_1", [_CAPS_BY_PROVIDER[type(tool_provider)]])
     gw = CapabilityGateway(
         capability_cache=cache,
         capability_providers=[tool_provider],

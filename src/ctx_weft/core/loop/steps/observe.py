@@ -195,17 +195,40 @@ class ObserveStep(Step):
         return boundary or state.act_exit_reason or "normal"
 
     async def _llm_observe(self, state, ctx, events) -> ObservationResult:
+        from ctx_weft.core.capabilities.cache import forbidden_by_template, pin_identity
+        from ctx_weft.core.registry import ResolvedProviders
         execution = _execution(ctx)
         background = execution.mode == ExecutionMode.BACKGROUND
         boundary = self.boundary_or_exit(state, execution.options.get("boundary"))
         judge_task = execution.options.get(
             "judge_task", (boundary == "task_switch" or judges(boundary)) if background else True)
         cache = ctx.capability_cache
-        # Session-global control tools survive per-agent cache eviction.
-        bound = cache.get(state.agent.id) if cache is not None else []
+        if state.extra.get("observe_restore_pins"):
+            from ctx_weft.core.capabilities.recovery import restore_observe_pins
+            await restore_observe_pins(state, ctx, execution.options)
+            state.extra.pop("observe_restore_pins", None)
+        forbidden = forbidden_by_template(state.extra.get("template"))
+        bound = []
+        if cache is not None:
+            resolved = ResolvedProviders.for_context(ctx.provider_ctx)
+            prepared = state.extra.get("bound_capabilities")
+            if prepared is None:
+                if resolved is not None:
+                    prepared = await cache.revalidate_pins(state.agent.id, state.task.id, ctx.provider_ctx,
+                                                           owners=resolved.by_name, forbidden=forbidden)
+                else:
+                    prepared = cache.available(state.agent.id, state.task.id, forbidden=forbidden)
+            refs = state.extra.setdefault("observe_capability_refs", {
+                pin_identity(cap) for cap in prepared if "observe" in cap.purposes})
+            current = cache.visible_pins(state.agent.id, state.task.id, prepared,
+                                         owners=resolved.by_name if resolved is not None else None,
+                                         forbidden=forbidden)
+            state.extra["bound_capabilities"] = current
+            bound = [cap for cap in current if pin_identity(cap) in refs and "observe" in cap.purposes]
         extra = {"observe_boundary": boundary,
                  "observe_index": execution.options.get("observe_index"),
-                 "observe_act_turns": execution.options.get("act_turns")}
+                 "observe_act_turns": execution.options.get("act_turns"),
+                 "observe_capability_refs": state.extra.get("observe_capability_refs")}
         record_ids = execution.options.get("context_record_ids")
         if record_ids is not None:
             extra["observe_record_ids"] = list(record_ids)
@@ -1156,6 +1179,7 @@ async def begin(state, ctx, boundary, judging):
     if state.extra.get("observe_id") != options["observe_id"]:
         state.extra.pop("fork_checkpoint", None)
         state.extra.pop("fork_checkpoint_prepared_event", None)
+        state.extra.pop("observe_capability_refs", None)
     state.extra.update(observe_id=options["observe_id"],
                        observe_effects=list(options.get("effects", [])))
     state.extra["observe_fork_options"] = options

@@ -407,32 +407,36 @@ class SqlEventStore(EventStore):
     @overload
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: None = None,
     ) -> StoredEvent | None: ...
 
     @overload
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: EventReadProjection,
     ) -> ProjectedStoredEvent | None: ...
 
     async def read_last_of_type(
         self, session_id: str, type_: str, *,
+        task_id: str = "", origin: str = "", run_id: str = "", through_position: int | None = None,
         projection: EventReadProjection | None = None,
     ) -> StoredEvent | ProjectedStoredEvent | None:
         """取该会话最后一条指定类型的已提交事件（position 最大）。只读一条。"""
         async with self._factory() as db:
             columns = projected_columns(projection) if projection is not None else [EventModel]
-            result = await db.execute(
-                select(*columns)
-                .where(
-                    EventModel.session_id == session_id,
-                    EventModel.type == str(type_),
-                    EventModel.position.isnot(None),
-                )
-                .order_by(EventModel.position.desc())
-                .limit(1)
-            )
+            filters = [EventModel.session_id == session_id, EventModel.type == str(type_),
+                       EventModel.position.isnot(None)]
+            if task_id:
+                filters.append(EventModel.task_id == task_id)
+            if origin:
+                filters.append(EventModel.origin == origin)
+            if run_id:
+                filters.append(EventModel.run_id == run_id)
+            if through_position is not None:
+                filters.append(EventModel.position <= through_position)
+            result = await db.execute(select(*columns).where(*filters).order_by(EventModel.position.desc()).limit(1))
             if projection is not None:
                 row = result.mappings().one_or_none()
                 return row_to_projected(row) if row is not None else None

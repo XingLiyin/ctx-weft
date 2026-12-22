@@ -53,6 +53,8 @@ Step -> ContextAssembler -> PromptContext -> Jinja + PromptBuilder -> LLMRequest
 | `core/assembler/` | Source 取事实、purpose 装配、Jinja 提示词程序及预算执行；不改变任务状态 |
 | `core/loop/capability_gateway.py` | 工具解析、鉴权、HITL、逻辑调用身份、执行与恢复对账 |
 | `core/capabilities/cache.py` | 按会话共享的能力缓存和 pin 生命周期；不在每个 Step 内另建缓存 |
+| `core/capabilities/resolver.py` / `CapabilityResolver` | Provider 召回、精确引用解析与绑定身份校验；供 Assembler、Gateway、冷恢复共用 |
+| `core/capabilities/recovery.py` | 读取已提交的能力快照及 pin 回执，恢复 Task pin |
 | `core/hitl/` | Registry 决定缓存、Service 请求生命周期、ReplyIntake 答复归一；协程等待在 loop/hitl_waiter.py |
 | `core/control/` | 持久事件折叠、查询视图、初始化校准与 SnapshotWriter |
 | `core/events/provider_emitter.py` | Provider 调用来源、发送生命周期与 EventBus 投递 |
@@ -146,7 +148,11 @@ Observe 继续决定是否折段并生成报告，以固定观察输入调用 `f
 
 宿主可在 `ProviderRegistry` 上登记一个 `ProviderResolver`，以 `ProviderSet` 返回本次附加的 `ToolRegistration`。Runtime 在任务派发、独立 Observe 和手动压缩入口调用 `resolve(ctx)`，合并静态成员、动态成员和策略。执行中的 Prepare、工具授权、调用和恢复共享同一个只读结果。解析失败或重名时终止本次装配。未登记 Resolver 的宿主继续使用静态成员。资源权限、连接和复用策略由宿主解释。
 
-每次 Prepare 重新执行召回。模板必选项按 Provider 批量 get()，与 retrieve() 的结果合并后去重并排除禁用项。get(index, ctx) 接受单个 ID 或 ID 列表，批量按输入顺序返回命中项并去重。模板可使用兼容别名，Prompt、pin 与执行路径核对规范 ID。小清单默认扫描一次 list()，大清单可按上下文维护索引。工具恢复策略在能力绑定时校验。执行时使用已绑定的工具，SkillExecutor 还核对当前任务中 Skill 的绑定身份。执行阶段不重复召回。任务内 pin 默认逐项过滤模板禁用项，显式请求原子模式时整组校验。Gateway 在恢复 Provider 事件流前将本批保留的能力 ID 写入 `payload["accepted_ids"]`。任务内 pin 在下一次模型请求中更新工具列表，不重写先前的基础 Prompt。重新派发和后续请求按当前成员、绑定版本及原子依赖组复核 pin。诊断通过 `ctx.extra["prompt_diagnostic"]` 标明只读请求，宿主可省略无法安全复现的动态能力。
+Prepare 通过 ContextAssembler 一次并发启动全部 Source。CapabilitySource 在此入口为所有执行成员并发执行 `retrieve`，同一次 Prepare 的能力召回共享一个派生 ProviderContext。模板必选能力的精确 `get` 也按 Provider 并发，结果按稳定顺序合并后复用 Task pin 的复核、恢复和累加逻辑。KnowledgeRetrievalSource 并发消费各 KnowledgeProvider 的 `retrieve`，按 Provider 优先级合并结果；类似任务由注册的 SimilarTaskKnowledgeProvider 提供。其他 Step 装配能力时读取现有 Task pin。
+
+每次 Prepare 重新执行召回，将新获得的能力追加到本 Task 的 pin 集合。本轮 retrieve 或 required get 已取得的定义直接参与复核，仅对尚未取得的历史 pin 按 Provider 批量 get；完整有效的定义通过现有 bound_capabilities 供当前 Run 使用。冷恢复比较最新 PrepareCompleted 与 Actor LLMPromptSent 的完整 Task pin 快照，使用提交位置较新的快照（旧版事件使用已有能力引用），再应用其 pin_snapshot_position 之后已提交的 CapabilityPinned。恢复引用后与本次召回结果一起复核，不单独重复 get。暂时无法获取、当前成员缺失或当前模板禁用的能力保留在已接纳集合，只有当前 Run 不可使用；复核完整原子组，不修改其他 Run 的绑定。仅前台 Prepare 明确召回时允许更新同一能力 ID 的绑定版本。模板必选项按 Provider 批量 get()，与 retrieve() 的结果合并后去重并排除禁用项。get(index, ctx) 接受单个 ID 或 ID 列表，批量按输入顺序返回命中项并去重。模板可使用兼容别名，Prompt、pin 与执行路径核对规范 ID。小清单默认扫描一次 list()，大清单可按上下文维护索引。工具恢复策略在能力绑定时校验。Gateway 按本次调用的工具 ID 使用当前 ProviderContext 精确 get，校验归属、绑定身份及当前 Step 的 purpose，再进入现有授权与执行流程；SkillExecutor 核对实际 Skill 的绑定身份。任务内 pin 默认逐项过滤模板禁用项，显式请求原子模式时整组校验。Gateway 将实际接纳的能力引用先提交为 CapabilityPinned，提交成功后更新 Task pin，并在恢复 Provider 事件流前将本批接纳的能力 ID 写入 `payload["accepted_ids"]`。提交确认的动态 pin 同时追加到当前 Run 的有效定义集合。下一次模型请求直接使用本 Run 的已获取定义更新工具列表，复用 Source 已收集的基础 Prompt 数据和 Provider 说明；现场编译不再向 Provider 查询能力。后续请求仅以内存中的 Task pin、当前成员、绑定身份和完整原子批次过滤该集合。历史 Prompt 由持久引用按 Provider 批量 get 后编译。诊断通过 `ctx.extra["prompt_diagnostic"]` 标明只读请求，宿主可省略无法安全复现的动态能力。
+PrepareCompleted 同时记录估算 token 数及完整 Task pin 快照（capability_pins），覆盖所有 purpose，也在 Prepare 转入 Compact 时记录。内建能力与其他能力一起进入 Task pin 集合。正常 Observe 复用原 Prepare 的能力定义，按当前 Task pin 确认绑定身份及用途；冷恢复按原 actor run 与 ObserveRequested 的提交切面读取最后一条 PrepareCompleted，合并该次 Observe 自身已确认的 CapabilityPinned。兼容旧 task_pins 字段，缺少快照时优先读取该次 Observe 自身的 LLMPromptSent，再读取 Actor LLMPromptSent 的能力引用。按引用记录的 purpose 选择需要精确 get 的能力（原子组完整复核），并以当前 Provider 声明的 observe purpose 选择可见工具。旧数据缺少内建观察能力时通过 ControlCapabilityProvider 的通用内建能力加载与策略过滤补齐 Task pin。已有 ObserveCompleted 的恢复无需重新绑定。任务终态时仍有后台执行则保留 Task pin，待后台执行退出后清理。
+
 没有新 Organizer 注册、公开 Plan/prepare/apply、ContextVar 或 CompactSnapshot。
 默认实现复用有界的不可变正文缓存，始终重新检查活动成员，按租户/会话隔离缓存键。
 普通工具通过调用/结果关联识别完成状态；被排除出对话协议的派发/silent 调用通过非渲染
@@ -170,7 +176,7 @@ ALM 保存 `ModelChoice(account, model, config)`，派发时解析为 `ResolvedM
 
 - 模板 identity facets（SOUL/ROLE 等）表达身份与质量原则；Jinja 表达提示词内容、顺序、调用指令和裁剪优先级；Python 负责事实、参数与机械预算。不要在 Source、Step、工具 schema 中复制另一套提示词程序。
 - 工具定义有独立预留预算，不作为普通文本任意裁掉。当前任务和工具调用/结果等受保护分组必须保持完整。
-- Runtime 通过 CapabilityCachePool 按 `(tenant_id, session_id)` 注入能力缓存；分区内保留 per-agent 快照、per-task pin 与共享控制工具。run 收尾只逐出 Agent 快照，task 终结清 pin，会话逐出回收整个分区。Provider 的集合描述通过 `describe(ctx).description` 按当前上下文读取，不从共享 `description` 属性猜作用域。
+- Runtime 通过 CapabilityCachePool 按 `(tenant_id, session_id)` 注入能力缓存；分区内保留 per-task 累积 pin。run 收尾保留 Task 能力。task 终态与后台退出时均通过 ExecutionRegistry 的在途执行记录判断是否清理 pin；会话逐出回收整个分区。Provider 的集合描述通过 `describe(ctx).description` 按当前上下文读取，不从共享 `description` 属性猜作用域。
 - 已关闭任务的 full / lean 胶囊是装配时的可选视图。预算选择不等于持久折叠；真正 demotion 才修改记录。无可用摘要时保留 raw 证据，不造空胶囊。
 - 更改提示词先读 `core/assembler/prompt_assets/README.md`，同时核对 en / zh 资源及渲染、预算和协议测试。
 

@@ -21,6 +21,7 @@ from ctx_weft.core.assembler import ContextAssembler, PromptContext
 from ctx_weft.core.events.provider_emitter import bind_provider_events, provider_call
 from ctx_weft.core.models.agent import Agent
 from ctx_weft.core.models.session import Session
+from ctx_weft.core.models.status import TERMINAL_TASK_STATUSES
 from ctx_weft.core.models.task import Task
 from ctx_weft.core.utils.event import new_event
 from ctx_weft.protocols import (
@@ -76,14 +77,20 @@ class StepExecution:
 
 
 @dataclass
+class BackgroundExecution:
+    task_id: str
+    task: asyncio.Task
+
+
+@dataclass
 class ExecutionRegistry:
     """Session-owned background tasks; latest indices never replace the full set."""
-    tasks: dict[str, asyncio.Task] = field(default_factory=dict)
+    tasks: dict[str, BackgroundExecution] = field(default_factory=dict)
     latest: dict[tuple[str, str], str] = field(default_factory=dict)
     observe_runs: dict[str, str] = field(default_factory=dict)
     observe_agents: dict[str, str] = field(default_factory=dict)
     recovering_observe_tasks: set[str] = field(default_factory=set)
-    metadata_stops: dict[str, tuple[str, Callable[[], None]]] = field(default_factory=dict)
+    metadata_stops: dict[str, Callable[[], None]] = field(default_factory=dict)
     metadata_commits: dict[str, list[Event]] = field(default_factory=dict)
     observe_start_commits: dict[str, tuple[Event, Callable[[], None]]] = field(default_factory=dict)
     _guards: dict[tuple[str, str], tuple[asyncio.Lock, int]] = field(default_factory=dict)
@@ -108,16 +115,16 @@ class ExecutionRegistry:
 
     def register(self, run_id: str, task_id: str, step: str, task: asyncio.Task,
                  *, agent_id: str, stop_metadata: Callable[[], None] | None = None,
-                 observe_id: str = "") -> None:
+                 observe_id: str = "", on_complete: Callable[[], None] | None = None) -> None:
         key = (task_id, step)
-        self.tasks[run_id] = task
+        self.tasks[run_id] = BackgroundExecution(task_id, task)
         self.latest[key] = run_id
         if step == "observe":
             self.observe_agents[run_id] = agent_id
         if observe_id:
             self.observe_runs[observe_id] = run_id
         if stop_metadata is not None:
-            self.metadata_stops[run_id] = (task_id, stop_metadata)
+            self.metadata_stops[run_id] = stop_metadata
 
         def complete(done):
             self.tasks.pop(run_id, None)
@@ -129,12 +136,29 @@ class ExecutionRegistry:
                 self.observe_runs.pop(observe_id, None)
             if not done.cancelled():
                 done.exception()
+            if on_complete is not None:
+                on_complete()
         task.add_done_callback(complete)
+
+    def has_running_steps(self, task_id: str) -> bool:
+        return any(execution.task_id == task_id and not execution.task.done()
+                   for execution in self.tasks.values())
+
+    def is_running(self, run_id: str, *, task_id: str = "") -> bool:
+        execution = self.tasks.get(run_id)
+        return (execution is not None and (not task_id or execution.task_id == task_id)
+                and not execution.task.done())
+
+    def clear_terminal_pins(self, cache, task) -> None:
+        if (cache is not None and getattr(task, "status", None) in TERMINAL_TASK_STATUSES
+                and not self.has_running_steps(task.id)):
+            cache.clear_pins(task.id)
 
     def stop_metadata(self, task_id: str | None = None) -> None:
         """Signal live metadata producers even after their actor token was deregistered."""
-        for owner, stop in list(self.metadata_stops.values()):
-            if task_id is None or owner == task_id:
+        for run_id, stop in list(self.metadata_stops.items()):
+            execution = self.tasks.get(run_id)
+            if execution is not None and (task_id is None or execution.task_id == task_id):
                 stop()
 
     async def emit_metadata_event(self, bus, event: Event) -> None:
@@ -152,7 +176,7 @@ class ExecutionRegistry:
 
     async def finish_metadata(self, bus) -> None:
         """Join only stopped metadata producers, then repair uncertain receipts."""
-        tasks = [self.tasks[rid] for rid in list(self.metadata_stops) if rid in self.tasks]
+        tasks = [self.tasks[rid].task for rid in list(self.metadata_stops) if rid in self.tasks]
         await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
         await self.confirm_metadata_commits(bus)
 
@@ -163,24 +187,22 @@ class ExecutionRegistry:
         event subscription, rather than waiting for an arbitrary earlier run.
         """
         run_id = self.latest.get((task_id, step))
-        task = self.tasks.get(run_id)
-        return run_id if task is not None and not task.done() else None
+        return run_id if run_id is not None and self.is_running(run_id) else None
 
     def observe_is_live(self, observe_id: str) -> bool:
         """An older report can still run after the task's latest report has ended."""
-        task = self.tasks.get(self.observe_runs.get(observe_id))
-        return task is not None and not task.done()
+        return self.is_running(self.observe_runs.get(observe_id, ""))
 
     async def wait(self, task_id: str, step: str = "observe") -> None:
         """Wait for the current run without propagating waiter cancellation to it."""
         run_id = self.pending_run_id(task_id, step)
         if run_id is not None:
-            await asyncio.shield(self.tasks[run_id])
+            await asyncio.shield(self.tasks[run_id].task)
 
     def pending_agent_observes(self, agent_id: str) -> tuple[asyncio.Task, ...]:
         """Include older runs even after a task's latest observation has ended."""
-        return tuple(self.tasks[rid] for rid, owner in self.observe_agents.items()
-                     if owner == agent_id and rid in self.tasks and not self.tasks[rid].done())
+        return tuple(self.tasks[rid].task for rid, owner in self.observe_agents.items()
+                     if owner == agent_id and rid in self.tasks and not self.tasks[rid].task.done())
 
     async def wait_agent_observes(self, agent_id: str) -> bool:
         """Drain this agent's observations without cancelling their producers."""
@@ -672,6 +694,7 @@ class StepDriver:
             # a later recap retry or accidentally park the background producer.
             local_ctx.cancel_token = None
             local_ctx.pause_token = None
+            snapshot.extra.pop("observe_capability_refs", None)
         if name == "recognize_intent":
             from ctx_weft.core.control.tokens import CancelToken
             # Metadata can outlive the actor. Its stop must not cancel an older
@@ -680,12 +703,18 @@ class StepDriver:
             if cancel_token is not None and cancel_token.is_cancelled:
                 local_ctx.cancel_token.cancel()
             cancel_token = local_ctx.cancel_token
+        cache = getattr(local_ctx, "capability_cache", None)
+        if name == "observe" and cache is not None:
+            if not snapshot.extra.get("observe_restore_pins"):
+                snapshot.extra.setdefault("bound_capabilities",
+                                          cache.available(snapshot.agent.id, snapshot.task.id))
         task = asyncio.create_task(self._run_background(step, snapshot, local_ctx))
         self.executions.register(snapshot.run_id, state.task.id, name, task,
             agent_id=state.agent.id,
             observe_id=(options or {}).get("observe_id", "") if name == "observe" else "",
             stop_metadata=(cancel_token.cancel
-                           if name == "recognize_intent" and cancel_token is not None else None))
+                           if name == "recognize_intent" and cancel_token is not None else None),
+            on_complete=lambda: self.executions.clear_terminal_pins(cache, snapshot.task))
         tm = getattr(ctx, "task_manager", None)
         if tm is not None and hasattr(tm, "track_background"):
             tm.track_background(task)

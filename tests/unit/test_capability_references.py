@@ -162,7 +162,7 @@ async def test_gateway_preserves_unlisted_pin_ref_but_sends_no_definition(caplog
 
     inputs, state, ctx, events = await setup()
     ctx.capability_cache = CapabilityCache()
-    ctx.capability_cache.put("a", [ToolCapability(provider="test", id="test:read", name="read", purposes=["act"])])
+    ctx.capability_cache.pin("a", "t", [ToolCapability(provider="test", id="test:read", name="read", purposes=["act"])])
     ctx.capability_cache.pin("a", "t", [
         ToolCapability(provider="test", id="test:expired", name="expired", purposes=["act"])])
     request = await build_llm_request(ctx, state, inputs)

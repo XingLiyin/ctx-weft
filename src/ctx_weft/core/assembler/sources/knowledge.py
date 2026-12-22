@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
@@ -50,18 +51,23 @@ class KnowledgeRetrievalSource:
 
         query = KnowledgeQuery(text=query_text, intent=self._intent, top_k=self._top_k)
 
-        for provider in deps.knowledge_providers:
+        async def retrieve(provider):
             with provider_call(deps.provider_ctx, provider):
-                async for doc in provider.retrieve(query, deps.provider_ctx):
-                    yield ContextBlock(
-                        id=generate_id("blk"),
-                        source=f"knowledge:{provider.name}",
-                        kind="reference",
-                        metadata={
-                            "doc_id": doc.id,
-                            "score": doc.score,
-                            "source": doc.source,
-                            "citation": doc.citation,
-                        },
-                        value=doc,
-                    )
+                return [doc async for doc in provider.retrieve(query, deps.provider_ctx)]
+
+        async with asyncio.TaskGroup() as group:
+            calls = [group.create_task(retrieve(provider)) for provider in deps.knowledge_providers]
+        for provider, call in zip(deps.knowledge_providers, calls, strict=True):
+            for doc in call.result():
+                yield ContextBlock(
+                    id=generate_id("blk"),
+                    source=f"knowledge:{provider.name}",
+                    kind="reference",
+                    metadata={
+                        "doc_id": doc.id,
+                        "score": doc.score,
+                        "source": doc.source,
+                        "citation": doc.citation,
+                    },
+                    value=doc,
+                )

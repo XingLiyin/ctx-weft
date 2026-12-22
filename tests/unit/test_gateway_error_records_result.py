@@ -82,7 +82,7 @@ def _state_ctx():
 
 def _gw(provider, mem, default_authorizer=None):
     cache = CapabilityCache()
-    cache.put("agt_1", [provider._cap()])
+    cache.pin("agt_1", "tsk_1", [provider._cap()])
     return CapabilityGateway(
         capability_cache=cache, capability_providers=[provider],
         memory=mem, event_bus=InProcessEventBus(),

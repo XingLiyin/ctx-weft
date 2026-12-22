@@ -64,7 +64,7 @@ async def test_loads_by_bare_name_from_qualified_skill_name(execution_instructio
         description="d",
     )
     cache = CapabilityCache()
-    cache.put("agt_1", [capability])
+    cache.pin("agt_1", "tsk_1", [capability])
     provider = _SkillProvider()
     provider.execution_instructions = execution_instructions
     request = SimpleNamespace(resolved_model=model_snapshot(20000, 0),

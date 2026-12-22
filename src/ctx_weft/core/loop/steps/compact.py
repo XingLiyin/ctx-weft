@@ -270,7 +270,8 @@ async def _summarize(
 ) -> str:
     """装配 purpose=compact 上下文并生成非空文本摘要，返回解析后的 digest。"""
     agent = state.agent
-    extra = {"compact_scope": scope, "organize_records": records}
+    extra = {"compact_scope": scope, "organize_records": records,
+             "use_bound_capabilities": "bound_capabilities" in state.extra}
     request = ContextRequest(
         purpose="compact",
         scope=state.scope,
@@ -390,7 +391,8 @@ async def _estimate_after_observe(state, ctx):
         resolved_model=state.resolved_model, template=state.extra.get("template"),
         bound_capabilities=state.extra.get("bound_capabilities", []),
         token_counter=ctx.llm.tokenizer.count,
-        extra={"staged_memory": staged(state.task.id) if staged is not None else []},
+        extra={"staged_memory": staged(state.task.id) if staged is not None else [],
+               "use_bound_capabilities": "bound_capabilities" in state.extra},
     )
     inputs = await ctx.assembler.assemble(request)
     prompt = await ctx.assembler.compile(

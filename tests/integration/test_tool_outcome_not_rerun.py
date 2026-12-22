@@ -20,7 +20,7 @@ import sqlite3
 import subprocess
 import sys
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -121,7 +121,7 @@ def _fixture(db_path):
     )
     tool = _ExternalEffectTool(db_path)
     cache = CapabilityCache()
-    cache.put("agent1", [tool.capability()])
+    cache.pin("agent1", "task1", [tool.capability()])
     gateway = CapabilityGateway(
         capability_cache=cache, capability_providers=[tool],
         memory=memory, event_bus=bus,
@@ -166,9 +166,8 @@ async def test_result_write_failure_then_reconcile_does_not_rerun(tmp_path):
     assert write_failed, "result write should have failed (simulated crash point)"
     assert _read_effects(db) == 1, "first execution: external side effect happened exactly once"
 
-    # 恢复（真实 ReconcileStep，只绕过能力发现——能力已绑定；与探针同一口径）
-    with patch("ctx_weft.core.loop.steps.reconcile.resolve_and_bind", new=AsyncMock()):
-        await ReconcileStep().execute(state, ctx)
+    # 恢复通过已有调用事实处理，无需全量召回。
+    await ReconcileStep().execute(state, ctx)
 
     # 翻转后契约（spec: tool-operations）：无账本记录 → 作结「无从查证」，副作用保持
     # 1 次。作结写成工具结果后循环继续，不停机（见 test_operation_recovery_policy）

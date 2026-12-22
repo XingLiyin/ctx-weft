@@ -47,7 +47,7 @@ async def test_two_servers_same_tool_name_coexist_and_route() -> None:
 
     # 1. Cache no longer raises on the shared bare name.
     cache = CapabilityCache()
-    cache.put("agt_1", [a._cap(), b._cap()])
+    cache.pin("agt_1", "tsk_1", [a._cap(), b._cap()])
 
     # 2. The LLM sees two distinct qualified names.
     request = SimpleNamespace(bound_capabilities=[a._cap(), b._cap()], purpose="act",

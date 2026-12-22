@@ -70,7 +70,7 @@ def _env():
     service = HitlService(registry=registry, event_bus=bus,
                           reply_intake=ReplyIntake(_PassthroughNormalizer()))
     cache = CapabilityCache()
-    cache.put(_AGENT_ID, [ToolCapability(
+    cache.pin(_AGENT_ID, "tsk_1", [ToolCapability(
         provider=PROVIDER_NAME,
         id=f"{PROVIDER_NAME}:ask_user", name="ask_user", kind="tool",
         description="Ask the user.")])

@@ -22,7 +22,7 @@ from ctx_weft.protocols import (
     ProviderContext,
     Purpose,
 )
-from ctx_weft.protocols.events import PersistenceUnavailableError
+from ctx_weft.protocols.events import EventStore, PersistenceUnavailableError
 from ctx_weft.protocols.knowledge import KnowledgeProvider
 
 if TYPE_CHECKING:
@@ -102,6 +102,8 @@ class ContextRequest:
     extra: dict[str, Any] = field(default_factory=dict)
     # Optional compilation options; their purpose must match the request.
     intent: PromptIntent | None = None
+    # Prepare explicitly requests fresh capability discovery; other steps use task pins.
+    recall_capabilities: bool = False
 
     def __post_init__(self) -> None:
         expected = {
@@ -253,10 +255,11 @@ class AssemblerDeps:
     provider_ctx: ProviderContext
     capability_cache: "CapabilityCache | None" = None
     task_manager: "TaskManager | None" = None
-    # provider_name → CapabilityProvider. Compilation resolves saved IDs through
-    # list() and reads the current provider description/skill definition.
+    # provider_name → CapabilityProvider. Historical compilation resolves saved IDs
+    # through get(); live inputs keep the definitions collected in this execution.
     capability_provider_index: dict[str, Any] = field(default_factory=dict)
     template_lookup: Any = None
+    event_store: EventStore | None = None
 
 
 # ── ContextAssembler ───────────────────────────────────────────────────────────
@@ -269,16 +272,35 @@ class ContextAssembler:
     sources: list[ContextSource]
     deps: AssemblerDeps
 
+    def _capability_scope(self):
+        ctx = self.deps.provider_ctx
+        return tuple(getattr(ctx, key, None) for key in ("tenant_id", "session_id", "task_id", "agent_id"))
+
+    def has_live_capabilities(self, inputs):
+        return (getattr(inputs, "_capability_owner", None) is self.deps.capability_provider_index
+                and inputs._capability_scope == self._capability_scope())
+
     async def assemble(self, request: ContextRequest) -> PromptContext:
         """Select sources and freeze their inputs directly in event form."""
         from ctx_weft.core.assembler.context import PromptContext
 
         context = PromptContext.from_request(request)
+        context._capability_owner = self.deps.capability_provider_index
+        context._capability_scope = self._capability_scope()
         context._record_context = (getattr(self.deps.provider_ctx, "tenant_id", "default"),
                                    self.deps.provider_ctx.session_id)
         staged_ids = {event.id for event in request.extra.get("staged_memory", [])}
-        async with asyncio.TaskGroup() as tg:
-            futs = [tg.create_task(self._collect(s, request)) for s in self.sources]
+        try:
+            async with asyncio.TaskGroup() as tg:
+                futs = [tg.create_task(self._collect(s, request)) for s in self.sources]
+        except BaseExceptionGroup as exc:
+            storage = exc.subgroup(PersistenceUnavailableError)
+            if storage is not None:
+                error = storage
+                while isinstance(error, BaseExceptionGroup):
+                    error = error.exceptions[0]
+                raise error from exc
+            raise
         for f in futs:
             for block in f.result():
                 context.add(block, staged_ids=staged_ids)
@@ -286,7 +308,8 @@ class ContextAssembler:
 
     async def compile(self, inputs: PromptContext | dict, *, template=None,
                       token_counter=estimate_tokens, reuse: bool = False,
-                      trim: bool = True, tool_refs: list[dict] | None = None) -> AssembledPrompt:
+                      trim: bool = True, tool_refs: list[dict] | None = None,
+                      tool_capabilities=None) -> AssembledPrompt:
         """Compile inputs; opt into reuse only for an unchanged runtime base.
 
         Use trim=False to estimate complete inputs before compaction. Otherwise
@@ -297,10 +320,8 @@ class ContextAssembler:
         """
         from ctx_weft.core.assembler.builder import PromptBuilder
         from ctx_weft.core.assembler.context import PromptContext, record_from_json
-        from ctx_weft.core.assembler.sources.capability import (
-            capability_blocks,
-            resolve_capabilities,
-        )
+        from ctx_weft.core.assembler.sources.capability import capability_blocks
+        from ctx_weft.core.capabilities.resolver import CapabilityResolver
         from ctx_weft.protocols.content import normalize_content_parts
 
         if isinstance(inputs, dict):
@@ -313,8 +334,23 @@ class ContextAssembler:
                           self.deps.provider_ctx.session_id)
         if reuse and (inputs.appended_messages or inputs.tools is not None):
             raise ValueError("only base prompt inputs can reuse compilation")
-        resolved, errors = await resolve_capabilities(inputs.capabilities + (selected_tools or []), self.deps)
-        capabilities = await capability_blocks(inputs.capabilities, resolved, self.deps)
+        if self.has_live_capabilities(inputs):
+            resolved = dict(inputs._capability_values)
+            capabilities = inputs._capability_blocks
+            errors = []
+            if tool_capabilities is not None:
+                # The base message keeps its Prepare definitions. Tool overrides
+                # use only the run's validated definitions, including new pins.
+                tool_resolved = {(cap.provider, cap.id): cap for cap in tool_capabilities}
+            else:
+                tool_resolved = resolved
+        else:
+            # Historical inputs contain identities only and must resolve once.
+            resolved, errors = await CapabilityResolver.resolve_refs(
+                inputs.capabilities + (selected_tools or []), providers=self.deps.capability_provider_index,
+                ctx=self.deps.provider_ctx, cache=self.deps.capability_cache)
+            capabilities = await capability_blocks(inputs.capabilities, resolved, self.deps)
+            tool_resolved = resolved
         cached = inputs._compiled_base
         if reuse and cached is not None:
             owner, memory, cached_template, counter, prompt = cached
@@ -331,7 +367,7 @@ class ContextAssembler:
                     and prompt._capability_facts == capabilities
                     and (same_budget or fits_budget)):
                 return await self._complete_request(prompt, inputs, selected_tools,
-                                                    resolved=resolved, errors=errors)
+                                                    resolved=tool_resolved, errors=errors)
         requested_template = template
         if template is None and inputs.template_id:
             if self.deps.template_lookup is None:
@@ -383,7 +419,7 @@ class ContextAssembler:
         if reuse:
             inputs._compiled_base = (record_context, self.deps.memory, requested_template,
                                      token_counter, prompt)
-        return await self._complete_request(prompt, inputs, selected_tools, resolved=resolved, errors=errors)
+        return await self._complete_request(prompt, inputs, selected_tools, resolved=tool_resolved, errors=errors)
 
     @staticmethod
     def _tool_refs(context, refs, resolved):
@@ -403,6 +439,7 @@ class ContextAssembler:
 
     async def _load_skill_definition(self, inputs, resolved, errors):
         from ctx_weft.core.assembler.context import json_value
+        from ctx_weft.core.capabilities.cache import CapabilityCache, matches_pin_reference
 
         if inputs.purpose != "act" or not inputs.skill_name:
             return {}
@@ -412,8 +449,14 @@ class ContextAssembler:
                 continue
             provider = self.deps.capability_provider_index[ref["provider"]]
             try:
-                with provider_call(self.deps.provider_ctx, provider):
-                    definition = await provider.load_definition(cap.name, self.deps.provider_ctx)
+                ctx = self.deps.provider_ctx
+                cache = self.deps.capability_cache
+                if isinstance(cache, CapabilityCache) and isinstance(ctx, ProviderContext) and not ctx.extra.get("prompt_diagnostic"):
+                    pinned = cache.references(ctx.task_id).get((cap.provider, cap.id))
+                    if pinned is not None and matches_pin_reference(pinned, cap):
+                        ctx = ctx.derive(extra={**ctx.extra, "_bound_skill": (cap.provider, cap.id, cap.name, cap.version)})
+                with provider_call(ctx, provider):
+                    definition = await provider.load_definition(cap.name, ctx)
                 if definition is not None:
                     value = json_value(definition)
                     execution_instructions = getattr(provider, "execution_instructions", "").strip()
@@ -433,20 +476,16 @@ class ContextAssembler:
             break
         return {}
 
-    async def _complete_request(self, base, inputs, tool_refs, *, resolved=None, errors=None):
-        from ctx_weft.core.assembler.sources.capability import resolve_capabilities
-
+    async def _complete_request(self, base, inputs, tool_refs, *, resolved, errors):
         if tool_refs is None and not inputs.appended_messages:
             return base
         prompt = copy(base)
         prompt.capability_errors = list(base.capability_errors)
         if tool_refs is not None:
-            if resolved is None:
-                resolved, errors = await resolve_capabilities(tool_refs, self.deps)
             prompt.tools = self._compile_tools(inputs, tool_refs, resolved)
             # Keep the attempted selection, including unavailable references.
             prompt.tool_refs = [dict(ref) for ref in tool_refs]
-            for error in errors or []:
+            for error in errors:
                 if error not in prompt.capability_errors:
                     prompt.capability_errors.append(error)
         prompt.messages = list(base.messages)

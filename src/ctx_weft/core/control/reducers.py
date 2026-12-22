@@ -1881,7 +1881,7 @@ def fold_hitl_snapshot(
 
 async def load_events_of_types(
     store, session_id: str, types: "tuple[EventType, ...]", *,
-    task_id: str = "", after_position: int = 0,
+    task_id: str = "", after_position: int = 0, payload_equals=None,
 ) -> list[Event]:
     """按类型取该会话的事件——**本文件这些折叠的统一数据入口**。
 
@@ -1906,7 +1906,7 @@ async def load_events_of_types(
         return []
     return [se.event for se in await store.read_range(
         session_id, after_position=after_position,
-        include_types=tuple(str(t) for t in types), task_id=task_id)]
+        include_types=tuple(str(t) for t in types), task_id=task_id, payload_equals=payload_equals)]
 
 
 #: 折叠所需的事件类型。供事件库按类型过滤读取，无需全量回放。

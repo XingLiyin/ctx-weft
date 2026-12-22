@@ -60,6 +60,121 @@ async def assemble(state, ctx):
         session=state.session, template=None, bound_capabilities=[]))
 
 
+async def test_prepare_recalls_all_sources_and_providers_once_per_pass(monkeypatch):
+    import asyncio
+    from ctx_weft.core.assembler.sources.capability import CapabilitySource
+    from ctx_weft.core.assembler.sources.knowledge import KnowledgeRetrievalSource
+    from ctx_weft.core.capabilities.cache import CapabilityCache
+    from ctx_weft.core.capabilities.control_tools import ControlCapabilityProvider
+    from ctx_weft.core.capabilities.skill_executor import SkillExecutorCapabilityProvider
+    from ctx_weft.protocols import KnowledgeDoc
+    from ctx_weft.protocols.capability import CapabilityProvider, CapabilityProviderInfo, ToolCapability
+
+    state, ctx = await harness()
+    state.task.user_prompt = "Find previous reports"
+    state.extra["template"] = None
+    cache = ctx.capability_cache = CapabilityCache()
+    controls = ControlCapabilityProvider()
+    skill_executor = SkillExecutorCapabilityProvider(NS())
+    arrived = []
+    contexts = []
+    barrier = asyncio.Barrier(6)
+
+    async def meet(name, call_ctx, capability=False):
+        arrived.append(name)
+        if capability:
+            contexts.append(call_ctx)
+        await asyncio.wait_for(barrier.wait(), timeout=3)
+
+    class Provider(CapabilityProvider):
+        def __init__(self, name):
+            self.name = name
+            self.cap = ToolCapability(id=f"{name}:lookup", provider=name, name="lookup")
+            self.calls = 0
+
+        async def retrieve(self, call_ctx):
+            self.calls += 1
+            await meet(self.name, call_ctx, capability=True)
+            return [self.cap] if self.calls == 1 else []
+
+        async def list(self, call_ctx):
+            return [self.cap]
+
+        async def describe(self, call_ctx):
+            return CapabilityProviderInfo(name=self.name)
+
+    class Knowledge:
+        def __init__(self, name):
+            self.name = name
+
+        async def retrieve(self, query, call_ctx):
+            assert query.text == "Find previous reports"
+            await meet(self.name, call_ctx)
+            yield KnowledgeDoc(self.name, self.name, 1.0, self.name)
+
+    def watch(provider):
+        original = provider.retrieve
+
+        async def retrieve(call_ctx):
+            await meet(provider.name, call_ctx, capability=True)
+            return await original(call_ctx)
+
+        return AsyncMock(side_effect=retrieve)
+
+    controls.retrieve = watch(controls)
+    skill_executor.retrieve = watch(skill_executor)
+    providers = [Provider("one"), Provider("two"), controls, skill_executor]
+    ctx.assembler = ContextAssembler([CapabilitySource(), KnowledgeRetrievalSource(), AgentRecallSource()],
+        AssemblerDeps(ctx.memory, [Knowledge("similar_tasks"), Knowledge("archive")], ctx.provider_ctx,
+                      capability_cache=cache, capability_provider_index={p.name: p for p in providers}))
+    monkeypatch.setattr(PrepareStep, "_should_compact", AsyncMock(return_value=False))
+
+    step = PrepareStep()
+    first = await step.execute(state, ctx)
+    second = await step.execute(state, ctx)
+    expected = {"one", "two", "control", "skill_executor", "similar_tasks", "archive"}
+    assert set(arrived[:6]) == set(arrived[6:]) == expected
+    assert len(arrived) == 12
+    assert all(item is contexts[0] for item in contexts[:4])
+    assert all(item is contexts[4] for item in contexts[4:])
+    assert contexts[0] is not contexts[4]
+    assert controls.retrieve.await_count == skill_executor.retrieve.await_count == 2
+    assert {"one:lookup", "two:lookup"} <= {cap.id for cap in cache.available(state.agent.id, state.task.id)}
+    assert not any(cap.provider == "skill_executor" for cap in cache.available(state.agent.id, state.task.id))
+    for outcome in (first, second):
+        assert outcome.next_step == "act"
+        assert [doc["metadata"]["doc_id"] for doc in outcome.state_patch["prompt_inputs"].knowledge] == [
+            "similar_tasks", "archive"]
+
+
+@pytest.mark.parametrize("compact", [False, True])
+async def test_prepare_completed_records_all_task_purposes(monkeypatch, compact):
+    from ctx_weft.core.capabilities.cache import CapabilityCache, pin_reference
+    from ctx_weft.protocols.capability import ToolCapability
+    from ctx_weft.protocols.events import EventType
+    from ctx_weft.providers.events import InMemoryEventStore
+
+    state, ctx = await harness()
+    ctx.capability_cache = CapabilityCache()
+    ctx.event_store = InMemoryEventStore()
+    actor = ToolCapability(id="p:act", name="act", provider="p", purposes=["act"])
+    observer = ToolCapability(id="p:observe", name="observe", provider="p", purposes=["observe"])
+    control = ToolCapability(id="control:report_observation", name="report_observation",
+                             provider="control", purposes=["observe"])
+    ctx.capability_cache.pin(state.agent.id, state.task.id, [control])
+    ctx.capability_cache.pin(state.agent.id, state.task.id, [actor, observer], atomic=True)
+    monkeypatch.setattr(PrepareStep, "_should_compact", AsyncMock(return_value=compact))
+    monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.commit_round", AsyncMock())
+    outcome = await PrepareStep().execute(state, ctx)
+    assert outcome.next_step == ("compact" if compact else "act")
+    event = next(event for event in outcome.events if event.type == EventType.PREPARE_COMPLETED)
+    assert event.payload["capability_pins"] == [
+        {"atomic": False, "capabilities": [pin_reference(control)]},
+        {"atomic": True, "capabilities": [pin_reference(actor), pin_reference(observer)]}]
+    assert "task_pins" not in event.payload
+    assert event.payload["pin_snapshot_position"] == 0
+
+
 @pytest.mark.parametrize("baseline", [0, 100])
 async def test_compact_estimates_history_that_sending_would_discard(monkeypatch, baseline):
     state, ctx = await harness()
@@ -71,7 +186,6 @@ async def test_compact_estimates_history_that_sending_would_discard(monkeypatch,
     state.agent.loop_guard.context_tokens = baseline
     state.agent.loop_guard.context_message_count = 2
     compact = AsyncMock(side_effect=_noop_compaction)
-    monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.resolve_and_bind", AsyncMock(return_value=[]))
     monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.commit_round", AsyncMock())
     monkeypatch.setattr("ctx_weft.core.loop.steps.compact._run_compact", compact)
 
@@ -110,7 +224,6 @@ async def test_required_overflow_can_be_compacted_before_sending(monkeypatch):
             metadata={"task_id": state.task.id})], ctx.provider_ctx)
         return CompactionResult(token_estimate, 10, target_tokens, (LevelResult("collapse", "task", 2, token_estimate - 10),), "target")
 
-    monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.resolve_and_bind", AsyncMock(return_value=[]))
     monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.commit_round", AsyncMock())
     compact_mock = AsyncMock(side_effect=compact)
     monkeypatch.setattr("ctx_weft.core.loop.steps.compact._run_compact", compact_mock)

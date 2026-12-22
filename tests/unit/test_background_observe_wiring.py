@@ -135,6 +135,37 @@ def _make_observe_state_ctx(task: Task, act_exit_reason: str):
     return state, ctx
 
 
+@pytest.mark.parametrize("changed", [False, True])
+async def test_observe_uses_prepare_binding_instead_of_later_actor_pins(monkeypatch, changed):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from ctx_weft.core.capabilities.cache import CapabilityCache, pin_identity
+    from ctx_weft.protocols.capability import ToolCapability
+    from ctx_weft.core.loop.steps.observe import ObserveStep
+
+    state, ctx = _make_observe_state_ctx(_make_root_task(), "plain_text")
+    ctx.capability_cache = CapabilityCache()
+    prepared = ToolCapability(id="p:prepared", provider="p", name="prepared", purposes=["observe"])
+    actor = ToolCapability(id="p:actor", provider="p", name="actor", purposes=["act"])
+    later = ToolCapability(id="p:later", provider="p", name="later", purposes=["observe"])
+    ctx.capability_cache.pin(state.agent.id, state.task.id, [prepared, actor])
+    state.extra["bound_capabilities"] = ctx.capability_cache.available(state.agent.id, state.task.id)
+    ctx.capability_cache.pin(state.agent.id, state.task.id, [later])
+    current = replace(prepared, binding_revision="new") if changed else prepared
+    if changed:
+        ctx.capability_cache.pin(state.agent.id, state.task.id, [current], replace_binding=True)
+    assemble = AsyncMock(wraps=ctx.assembler.assemble)
+    monkeypatch.setattr(ctx.assembler, "assemble", assemble)
+    monkeypatch.setattr(ObserveStep, "_run_react", AsyncMock(return_value=(None, "")))
+
+    await ObserveStep()._llm_observe(state, ctx, [])
+
+    request = assemble.await_args.args[0]
+    assert request.bound_capabilities == ([] if changed else [prepared])
+    assert state.extra["observe_capability_refs"] == {pin_identity(prepared)}
+    assert ctx.capability_cache.available(state.agent.id, state.task.id) == [current, actor, later]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("child,boundary,report_boundary", [
     (False, "max_turns", "mechanical"),

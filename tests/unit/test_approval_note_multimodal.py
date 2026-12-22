@@ -87,7 +87,7 @@ async def _run(provider, authorizer):
                                      task_id="tsk_1", agent_id="agt_1"),
     )
     cache = CapabilityCache()
-    cache.put("agt_1", [provider._cap()])
+    cache.pin("agt_1", "tsk_1", [provider._cap()])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[provider],
         memory=mem, event_bus=InProcessEventBus(), default_authorizer=authorizer,

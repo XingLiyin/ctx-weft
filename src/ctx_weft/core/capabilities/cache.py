@@ -1,22 +1,14 @@
-"""CapabilityCache：capability 快照，按 agent / task 分区。
-
-**填充方是 PrepareStep，不是 ALM**：全仓唯一的 `put()` 调用点在
-`core/loop/steps/_capabilities.py`——每次 run 的 prepare 阶段解析完 capability 后写入，
-`core/loop/capability_gateway.py` 在每次工具调用时读。改造前这里写的是「实例化时填充
-（AgentLifecycleManager.instantiate）」，那条线早已搬去 PrepareStep，文件与注释都没跟着走
-（同批还查出 `TaskManager._session_registry` 的 docstring 也在描述一个已不存在的关系）。
-
-runtime 按 (tenant_id, session_id) 注入独立缓存分区，分区跨 run 存活；
-per-agent 快照可被 `evict` 逐出，分区内 `register_global` 存的控制工具不随之逐出。
-"""
+"""Task-scoped capability pins."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 from ctx_weft.core.events.provider_emitter import provider_call
-from ctx_weft.protocols.capability import Capability
+from ctx_weft.protocols.capability import Capability, SkillCapability
 from ctx_weft.protocols.events import PersistenceUnavailableError
 from ctx_weft.protocols.context import ProviderContext
 
@@ -27,334 +19,322 @@ class DuplicateCapabilityName(Exception):
     pass
 
 
+def pin_reference(capability: Capability) -> dict:
+    """The identity needed to revalidate an accepted pin after restart."""
+    ref = {"provider": capability.provider, "id": capability.id,
+           "qualified_name": capability.qualified_name, "binding_revision": capability.binding_revision,
+           "purposes": list(capability.purposes)}
+    if isinstance(capability, SkillCapability):
+        ref["version"] = capability.version
+    return ref
+
+
+def pin_identity(capability: Capability) -> tuple:
+    return (capability.provider, capability.id, capability.kind, capability.name,
+            capability.qualified_name, capability.binding_revision, getattr(capability, "version", None))
+
+
+def matches_pin_reference(ref: dict, cap: Capability) -> bool:
+    actual = pin_reference(cap)
+    return all(actual.get(key) == ref[key]
+               for key in ("provider", "id", "qualified_name", "binding_revision", "version") if key in ref)
+
+
+def forbidden_by_template(template) -> set[str] | None:
+    if template is None:
+        return None
+    return {ref.capability_id for ref in getattr(template, "capability_refs", ()) if ref.mode == "forbidden"}
+
+
+@dataclass(frozen=True)
+class _TaskPin:
+    """One accepted binding, even when its live provider is temporarily unavailable."""
+
+    reference: dict
+    capability: Capability | None = None
+
+    @property
+    def id(self) -> str:
+        return self.reference["id"]
+
+
 @dataclass
 class CapabilityCache:
-    """in-memory capability 快照——**工具面的唯一真相源**。
+    """A task accumulates capability pins across Prepare, recovery and tool discovery."""
 
-    三个槽，按生命周期分：
-      _store / _by_*     per-agent，每个 run 由 prepare 重写（put）、run 收尾逐出（evict）
-      _global_by_*       当前 tenant/session 内共享的控制工具，register_global 写入，
-                         不随 evict 逐出；per-agent 的模板禁用在**读的出口**裁（_globals_for）
-      _pinned            per-task，运行期 pin 进来的能力，跨同 task 的多个 run 存活
-
-    支持 by-id 和 by-name 查找。LLM 看到的工具数组由 AssembledPrompt 每次读 tools 时经
-    `available()` 现算（sources/capability.py::build_llm_tools），不再是装配期的拷贝——
-    所以运行期 pin 进来的能力当轮即可见。
-    """
-
-    _store: dict[str, list[Capability]] = field(default_factory=dict)
-    _by_name: dict[tuple[str, str], Capability] = field(default_factory=dict)
-    _by_qualified: dict[tuple[str, str], Capability] = field(default_factory=dict)
-    # 全局区：内置控制工具——**不随 evict 逐出**，存在的理由只有一条：fire-and-forget 的
-    # background observe 常在本 run 收尾 evict 之后才真正跑到（装配读 get、派发读
-    # get_by_qualified_name），per-agent 槽那时已空。与 per-agent（_store/_by_*）互补：
-    # put 存 per-run 解析的 skill/mcp/agent；register_global 存控制工具
-    # （report_observation / update_task_metadata …）。
-    #
-    # **key 不含 agent_id，内容是「所有跑过的 agent 注册过的控制工具」的并集**
-    # （register_global 只写不删）。所以模板 forbidden 在这里裁不掉——解析期过滤掉的那条，
-    # 只要另一个不禁它的 agent 跑过一轮就会被原样补回来。per-agent 的差别一律在**出口**
-    # 按 _forbidden 裁，见 _globals_for。
-    #
     # CapabilityCachePool 按 tenant/session 分区；本槽只在该分区内跨 agent/run 共享。
-    _global_by_name: dict[str, Capability] = field(default_factory=dict)
-    _global_by_qualified: dict[str, Capability] = field(default_factory=dict)
-    # per-task pin 区：运行期由 provider 经 CapabilityEvent(kind="pin") 加进来的能力
-    # （task_id → 按插入顺序排列的能力列表）。**独立于 _store 的第三个槽**，理由是生命周期
-    # 不同：_store 按 agent 存、每个 run 重写重逐（put/evict），pin 按 task 存、要跨同一 task 的
-    # 多次 run（retry）活着。混进 _store 就等于「每次 retry 丢光刚发现的工具」。
-    _pinned: dict[str, list[Capability]] = field(default_factory=dict)
+    # All task capabilities use the same pins, independent of the discovery source.
+    _pinned: dict[str, list[_TaskPin]] = field(default_factory=dict)
+    _restored_tasks: set[str] = field(default_factory=set)
     # Singleton groups represent independent pins. Shared members use one slot.
     _pin_groups: dict[str, set[frozenset[str]]] = field(default_factory=dict)
-    # agent_id → 模板 forbidden 的 capability id。put() 时记下，两处据此挡回——
-    # 模板的禁用是硬边界，谁都不能绕过它：
-    #   · pin()      —— 运行期加进来的能力不走解析路径，只有这里挡得住。
-    #   · _globals_for() —— 全局区的内容是并集、按名存，per-agent 的裁剪只能在出口做。
-    # per-agent 的 _store 不必再裁：CapabilityResolver 已在解析期删掉 forbidden。
-    # **不随 evict 清**：evict 每个 run 都跑，而 fire-and-forget 的 background observe 可能在
-    # evict 之后才真正走到 gateway；那一刻若 _forbidden 已空，一个 pin 就能绕过模板禁用。
-    # 代价只是常驻一份 id 集合，量级与 runtime 持有的 agent 记录同阶，不是新的一类泄漏。
+    # Serialize the durable pin acceptance and prompt snapshot for a task.
+    _publication_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    # Standalone callers may supply a default policy. Runs pass their own template policy.
     _forbidden: dict[str, set[str]] = field(default_factory=dict)
     # 默认不限制任务累计数量。单次发现的返回规模由 Provider 控制。
     max_pins: int | None = None
 
-    def register_global(self, capabilities: list[Capability]) -> None:
-        """注册全局能力（控制工具）。幂等覆盖；不进 per-agent，故 evict 不逐出。
+    def set_forbidden(self, agent_id: str, forbidden_ids: set[str]) -> None:
+        self._forbidden[agent_id] = set(forbidden_ids)
 
-        **只写不删**：传进来的是调用方按自己模板裁过的那份，而这个槽是所有 agent 共用的，
-        按一个 agent 的禁用去删另一个 agent 还要用的工具是错的。裁剪一律在出口做
-        （`_globals_for`）。
-        """
-        for cap in capabilities:
-            self._global_by_name[cap.name] = cap
-            self._global_by_qualified[cap.qualified_name] = cap
+    def pins_restored(self, task_id: str) -> bool:
+        return task_id in self._restored_tasks
 
-    # ── 全局区的出口裁剪 ──────────────────────────────────────────────────────
+    def mark_pins_restored(self, task_id: str) -> None:
+        self._restored_tasks.add(task_id)
 
-    def _forbids(self, agent_id: str, cap: Capability | None) -> bool:
-        """这个 agent 的模板是否禁用了这条能力。"""
-        return cap is not None and cap.matches_policy(self._forbidden.get(agent_id) or set())
+    def publication_lock(self, task_id: str) -> asyncio.Lock:
+        return self._publication_locks.setdefault(task_id, asyncio.Lock())
 
-    def _globals_for(self, agent_id: str) -> list[Capability]:
-        """全局区里对**这个 agent** 可见的那部分。
+    def pin_snapshot(self, agent_id: str, task_id: str) -> list[dict]:
+        """Freeze all accepted identities, including temporarily unavailable bindings."""
+        pins = self._pinned.get(task_id, ())
+        by_id = {pin.id: pin for pin in pins}
+        order = {pin.id: i for i, pin in enumerate(pins)}
+        groups = [group for group in self._pin_groups.get(task_id, ()) if group <= by_id.keys()]
+        groups.sort(key=lambda group: sorted(order[cid] for cid in group))
+        return [{"atomic": len(group) > 1,
+                 "capabilities": [deepcopy(by_id[cid].reference) for cid in sorted(group, key=order.get)]}
+                for group in groups]
 
-        为什么裁剪非在出口不可：全局区按名存、内容是并集（见字段注释），解析期
-        （`_capabilities.resolve_capabilities`）过滤掉的控制工具，只要另一个不禁它的
-        agent——典型是 root——跑过一轮 prepare，就会被原样注册回来。于是「子模板禁掉某个
-        控制工具」在有第二个 agent 的会话里必然失效，且失效是永久的（全局区连 evict
-        都不逐）。
+    def references(self, task_id: str) -> dict[tuple[str, str], dict]:
+        return {(pin.reference["provider"], pin.id): pin.reference for pin in self._pinned.get(task_id, ())}
 
-        **四个读全局区的出口都要裁**（get / get_by_name / get_by_qualified_name /
-        available），不能只裁工具面：gateway 派发走的是 get_by_qualified_name，工具面里
-        没有、模型凭历史对话里的名字硬调一次照样通。
+    @staticmethod
+    def _matches(pin, cap):
+        return (pin is not None and matches_pin_reference(pin.reference, cap)
+                and (pin.capability is None or pin_identity(pin.capability) == pin_identity(cap)))
 
-        `_forbidden` 刻意不随 evict 清（见字段注释），所以在 evict 之后才跑到这里的
-        background observe 同样受这道裁剪约束——那正是全局区存在的那条路径。
-        """
-        forbidden = self._forbidden.get(agent_id)
-        values = self._global_by_qualified.values()
-        if not forbidden:
-            return list(values)
-        return [c for c in values if not c.matches_policy(forbidden)]
+    def matches_pin(self, task_id: str, cap: Capability, *, agent_id="", forbidden=None) -> bool:
+        pin = next((pin for pin in self._pinned.get(task_id, ()) if pin.id == cap.id), None)
+        return self._matches(pin, cap) and not cap.matches_policy(self._policy(agent_id, forbidden))
 
-    def put(
-        self,
-        agent_id: str,
-        capabilities: list[Capability],
-        forbidden_ids: set[str] | None = None,
-    ) -> None:
-        """存入 agent 的 capability 快照，按 cap.id 去重（qualified 名作 LLM 入口键）。
+    def pin_reference_by_name(self, task_id, qualified_name, *, candidates=()):
+        for pin in self._pinned.get(task_id, ()):
+            if pin.reference.get("qualified_name") == qualified_name:
+                return pin.reference
+        # Legacy references may not have a stored qualified name until Prepare.
+        for cap in candidates:
+            if cap.qualified_name == qualified_name and self.matches_pin(task_id, cap):
+                return self.references(task_id)[(cap.provider, cap.id)]
+        return None
 
-        `forbidden_ids` 是模板声明的禁用集合，记下来供 pin() 就地过滤。
+    def visible_pins(self, agent_id, task_id, capabilities, *, owners=None, forbidden=None):
+        """Filter a run's already validated definitions using current in-memory membership."""
+        policy = self._policy(agent_id, forbidden)
+        current = {pin.id: pin for pin in self._pinned.get(task_id, ())}
+        visible = [cap for cap in capabilities if self._matches(current.get(cap.id), cap)
+                   and (owners is None or cap.provider in owners) and not cap.matches_policy(policy)]
+        _, retained = self._complete_groups(visible, self._pin_groups.get(task_id, ()))
+        return [cap for cap in visible if cap.id in retained]
 
-        **绝不碰 _pinned**：put 是每次 run 的 prepare 都跑的，同一 task 的 retry 会再跑一遍；
-        在这里清 pin 就等于「agent 每次重试都要重新发现同一批工具」。pin 在 task
-        落终态或整个会话分区逐出时回收。
-        """
-        seen_ids: set[str] = set()
-        seen_names: set[str] = set(self._global_by_qualified)
-        for cap in capabilities:
-            qname = cap.qualified_name
-            if cap.id in seen_ids or qname in seen_names:
-                raise DuplicateCapabilityName(
-                    f"Duplicate capability id '{cap.id}' for agent {agent_id}"
-                )
-            seen_ids.add(cap.id)
-            seen_names.add(qname)
+    def materialize_pins(self, task_id, capabilities):
+        """Hydrate the accepted bindings during foreground Prepare without changing groups."""
+        found = {cap.id: cap for cap in capabilities}
+        slot = self._pinned.get(task_id)
+        if slot is not None:
+            self._pinned[task_id] = [
+                _TaskPin(pin_reference(cap), cap) if (cap := found.get(pin.id)) is not None and self._matches(pin, cap)
+                else pin for pin in slot]
 
-        # Validate the entire replacement before changing any live index or policy.
-        self.evict(agent_id)
-        if forbidden_ids is not None:
-            self._forbidden[agent_id] = set(forbidden_ids)
-        self._store[agent_id] = list(capabilities)
-        for cap in capabilities:
-            self._by_name[(agent_id, cap.name)] = cap          # bare: skill lookup / display
-            self._by_qualified[(agent_id, cap.qualified_name)] = cap  # qualified: LLM tool calls
-
-    def get(self, agent_id: str) -> list[Capability]:
-        """获取 agent 的完整 capability 列表（per-agent 快照 + 全局控制工具）。
-
-        per-agent 快照缺失（未 put 过，或已被 evict）时不再 raise：退化为「只有全局控制工具」而
-        非整体报错——调用方（如 fire-and-forget 的 background observe）常在 evict 之后才真正跑到
-        这里，此时仍应能解析全局控制工具（register_global 不随 evict 逐出，见 get_by_qualified_name
-        同一注释）。全局那半按本 agent 的模板禁用裁过（`_globals_for`）。
-        """
-        caps = self._store.get(agent_id, [])
-        globals_ = self._globals_for(agent_id)
-        if not globals_:
-            return list(caps)
-        seen = {c.id for c in caps}
-        return list(caps) + [c for c in globals_ if c.id not in seen and not self._forbids(agent_id, c)]
-
-    def get_by_name(self, agent_id: str, name: str) -> Capability | None:
-        """按裸名查找（skill 加载等内部路径）；per-agent miss 回退全局区（同样过模板禁用）。"""
-        hit = self._by_name.get((agent_id, name)) or self._global_by_name.get(name)
-        return None if self._forbids(agent_id, hit) else hit
+    def _policy(self, agent_id: str, forbidden: set[str] | None) -> set[str]:
+        return self._forbidden.get(agent_id, set()) if forbidden is None else forbidden
 
     def get_by_qualified_name(
-        self, agent_id: str, qualified_name: str, task_id: str = "",
+        self, agent_id: str, qualified_name: str, task_id: str = "", *, forbidden=None,
     ) -> Capability | None:
-        """按 LLM 所见的 qualified 名查找（gateway 工具调用路径）：per-agent 快照 →
-        全局区 → 本 task 的 pin。
-
-        per-agent miss 回退全局区——控制工具非 per-agent 可逐出资源，evict 后仍能解析（修
-        background observe 竞态）。pin 区排在最后且**必须显式给 task_id**：不给的调用点
-        （不在 task 语境里的内部路径）行为一字不变。
-
-        模板禁用的直接返回 None，**不再往下落到 pin 区**：pin() 自己已经过了同一道
-        forbidden，落下去也必然查无，不如就地说清「这条对本 agent 不存在」。这道判决对
-        gateway 是硬边界——工具面里没有它不等于调不到，模型凭历史对话里的名字硬调一次
-        就能绕过去（本方法正是那次调用的解析入口）。
-        """
-        hit = (
-            self._by_qualified.get((agent_id, qualified_name))
-            or self._global_by_qualified.get(qualified_name)
-        )
-        if self._forbids(agent_id, hit):
-            return None
-        if hit is not None or not task_id:
-            return hit
-        return next(
-            (c for c in self._pinned.get(task_id, []) if c.qualified_name == qualified_name and not self._forbids(agent_id, c)),
-            None,
-        )
+        """Look up a visible tool in the task's pins."""
+        return next((cap for cap in self.available(agent_id, task_id, forbidden=forbidden)
+                     if cap.qualified_name == qualified_name), None)
 
     # ── per-task pin 区 ───────────────────────────────────────────────────────
 
-    def pin(self, agent_id: str, task_id: str, caps: list[Capability], *, atomic: bool = False) -> list[str]:
+    def pin(self, agent_id: str, task_id: str, caps: list[Capability], *, atomic: bool = False,
+            forbidden=None, replace_binding: bool = False) -> list[str]:
         """运行期把能力加进当前 task 的可用面（provider 的 `pin` 事件经 gateway 落到这里）。
 
-        按 id 去重并遵守模板禁用。显式配置 max_pins 时，超限的原子组整批拒绝，
-        非原子批次按插入顺序移除最早的能力。返回本批中最终保留的 ID，含先前已固定的项。
+        按 id 去重并遵守模板禁用。显式配置 max_pins 时，超限的原子组整批拒绝；
+        非原子批次只接受剩余容量内的新能力。返回本批中最终保留的 ID，含先前已固定的项。
         """
+        return self._pin(agent_id, task_id, caps, atomic=atomic, apply=True,
+                         forbidden=forbidden, replace_binding=replace_binding)
+
+    def preview_pin(self, agent_id: str, task_id: str, caps: list[Capability], *, atomic: bool = False,
+                    forbidden=None) -> list[str]:
+        return self._pin(agent_id, task_id, caps, atomic=atomic, apply=False, forbidden=forbidden)
+
+    def _pin(self, agent_id, task_id, caps, *, atomic, apply, forbidden, replace_binding=False):
         if not task_id or not caps:
             return []
-        forbidden = self._forbidden.get(agent_id) or set()
+        forbidden = self._policy(agent_id, forbidden)
         slot = list(self._pinned.get(task_id, ()))
-        live = self.available(agent_id, task_id)
-        by_name = {c.qualified_name: c.id for c in live}
-        by_id = {c.id: (c.provider, c.qualified_name, c.binding_revision) for c in live}
+        by_name = {p.reference["qualified_name"]: p.id for p in slot if p.reference.get("qualified_name")}
+        index = {pin.id: i for i, pin in enumerate(slot)}
+        attempted = {}
         for cap in caps:
             if cap.matches_policy(forbidden):
                 continue
-            identity = (cap.provider, cap.qualified_name, cap.binding_revision)
-            if (by_name.setdefault(cap.qualified_name, cap.id) != cap.id
-                    or by_id.setdefault(cap.id, identity) != identity):
+            identity = pin_identity(cap)
+            if by_name.get(cap.qualified_name, cap.id) != cap.id or attempted.setdefault(cap.id, identity) != identity:
                 raise DuplicateCapabilityName(f"Conflicting pin for {cap.id!r}")
-        existing = {c.id for c in slot}
-        for cap in caps:
-            if cap.matches_policy(forbidden) or cap.id in existing:
-                continue
-            slot.append(cap)
-            existing.add(cap.id)
+            candidate = _TaskPin(pin_reference(cap), cap)
+            if cap.id in index:
+                old = slot[index[cap.id]]
+                if (old.reference["provider"] != cap.provider
+                        or (old.capability is not None and old.capability.kind != cap.kind)
+                        or (not replace_binding and (not matches_pin_reference(old.reference, cap)
+                            or (old.capability is not None and pin_identity(old.capability) != identity)))):
+                    raise DuplicateCapabilityName(f"Conflicting pin for {cap.id!r}")
+                if replace_binding or old.capability is None:
+                    by_name.pop(old.reference.get("qualified_name"), None)
+                    slot[index[cap.id]] = candidate
+            else:
+                index[cap.id] = len(slot)
+                slot.append(candidate)
+            by_name[cap.qualified_name] = cap.id
         excess = 0 if self.max_pins is None else max(0, len(slot) - self.max_pins)
         if atomic and (excess or any(c.matches_policy(forbidden) for c in caps)):
             raise ValueError("Cannot pin the complete group")
         if excess:
-            del slot[:excess]
+            slot = slot[:max(len(self._pinned.get(task_id, ())), self.max_pins)]
         groups = set(self._pin_groups.get(task_id, ()))
         added = frozenset(c.id for c in caps if not c.matches_policy(forbidden))
         if atomic:
             groups.add(added)
         else:
             groups.update(frozenset((cid,)) for cid in added)
-        self._retain_complete(task_id, slot, groups)
-        retained = {c.id for c in self._pinned[task_id]}
+        complete, retained = self._complete_groups(slot, groups)
         accepted = list(dict.fromkeys(c.id for c in caps if c.id in added and c.id in retained))
-        logger.info("Capability pin accepted: task=%s batch=%d total=%d",
-                    task_id, len(accepted), len(retained))
+        if apply:
+            self._pin_groups[task_id] = complete
+            self._pinned[task_id] = [pin for pin in slot if pin.id in retained]
+            logger.info("Capability pin accepted: task=%s batch=%d total=%d",
+                        task_id, len(accepted), len(retained))
         return accepted
 
-    def _retain_complete(self, task_id, slot, groups):
+    @staticmethod
+    def _complete_groups(slot, groups):
         ids = {cap.id for cap in slot}
         complete = {g for g in groups if g and g <= ids}
-        retained = set().union(*complete)
-        self._pin_groups[task_id] = complete
-        self._pinned[task_id] = [c for c in slot if c.id in retained]
+        return complete, set().union(*complete)
+
+    def restore_references(self, task_id: str, groups: list[dict]) -> None:
+        """Keep committed references in the task slot before resolving their live definitions."""
+        slot = {pin.id: pin for pin in self._pinned.get(task_id, ())}
+        accepted_groups = set(self._pin_groups.get(task_id, ()))
+        names = {pin.reference["qualified_name"]: pin.id for pin in slot.values()
+                 if pin.reference.get("qualified_name")}
+        for group in groups:
+            refs = group.get("capabilities", [])
+            eligible = {}
+            group_names = dict(names)
+            for ref in refs:
+                if not isinstance(ref, dict) or not ref.get("id") or not ref.get("provider"):
+                    continue
+                cid, name = ref["id"], ref.get("qualified_name")
+                old = slot.get(cid)
+                if old is not None and any(ref.get(key) != old.reference[key]
+                                           for key in ("provider", "qualified_name", "binding_revision", "version")
+                                           if key in ref and key in old.reference):
+                    continue
+                if name and group_names.get(name, cid) != cid:
+                    continue
+                if old is not None and old.capability is None:
+                    eligible[cid] = _TaskPin({**old.reference, **deepcopy(ref)})
+                else:
+                    eligible[cid] = old or _TaskPin(deepcopy(ref))
+                if name:
+                    group_names[name] = cid
+            if group.get("atomic") is True and len(eligible) != len(refs):
+                continue
+            if group.get("atomic") is True and eligible:
+                accepted_groups.add(frozenset(eligible))
+            else:
+                accepted_groups.update(frozenset((cid,)) for cid in eligible)
+            slot.update(eligible)
+            names.update({pin.reference["qualified_name"]: pin.id for pin in eligible.values()
+                          if pin.reference.get("qualified_name")})
+        if slot:
+            self._pinned[task_id] = list(slot.values())
+            self._pin_groups[task_id] = accepted_groups
 
     async def revalidate_pins(self, agent_id, task_id, ctx, *, owners, forbidden=None, selected=()):
-        """Only keep pins that can be proved against this execution's owners."""
+        """Validate a run's pins, reusing definitions already fetched by this Prepare."""
         slot = self._pinned.get(task_id)
         if not slot:
-            return
-        if forbidden is None:
-            forbidden = self._forbidden.get(agent_id, set())
+            return []
+        forbidden = self._policy(agent_id, forbidden)
         by_name = {c.qualified_name: c.id for c in selected}
         by_id = {c.id: c for c in selected}
+        known = {(cap.provider, cap.id): cap for cap in selected}
         requests = {}
         for old in slot:
-            requests.setdefault(old.provider, []).append(old.id)
-        listings = {}
+            name = old.reference["provider"]
+            if name in owners and (name, old.id) not in known and old.id not in forbidden:
+                requests.setdefault(name, []).append(old.id)
+        async def listing(name, ids):
+            owner = owners.get(name)
+            if owner is None:
+                return {}
+            try:
+                with provider_call(ctx, owner):
+                    rows = await owner.get(ids, ctx)
+                indexed = {}
+                for row in rows:
+                    if row.id in ids:
+                        row.validate_for(name)
+                        indexed[row.id] = row if row.id not in indexed else None
+                return indexed
+            except PersistenceUnavailableError:
+                raise
+            except Exception:
+                logger.warning("Cannot revalidate pins from %s", name, exc_info=True)
+                return {}
+
+        results = await asyncio.gather(*(listing(name, ids) for name, ids in requests.items()),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        listings = dict(zip(requests, results, strict=True))
         valid = []
         for old in slot:
-            if old.provider not in listings:
-                owner = owners.get(old.provider)
-                try:
-                    if owner is None:
-                        listings[old.provider] = {}
-                    else:
-                        with provider_call(ctx, owner):
-                            rows = await owner.get(requests[old.provider], ctx)
-                        indexed = {}
-                        for row in rows:
-                            indexed[row.id] = row if row.id not in indexed else None
-                        listings[old.provider] = indexed
-                except PersistenceUnavailableError:
-                    raise
-                except Exception:
-                    logger.warning("Cannot revalidate pins from %s", old.provider, exc_info=True)
-                    listings[old.provider] = {}
-            cap = listings[old.provider].get(old.id)
-            if cap is None:
+            name = old.reference["provider"]
+            cap = known.get((name, old.id)) or listings.get(name, {}).get(old.id)
+            if cap is None or name not in owners:
                 continue
-            cap.validate_for(old.provider)
-            def identity(c):
-                return c.provider, c.kind, c.qualified_name, c.binding_revision
-            if (identity(cap) != identity(old) or cap.matches_policy(forbidden)
+            if (not matches_pin_reference(old.reference, cap) or cap.matches_policy(forbidden)
+                    or (old.capability is not None and pin_identity(old.capability) != pin_identity(cap))
                     or by_name.get(cap.qualified_name, cap.id) != cap.id
-                    or identity(by_id.get(cap.id, cap)) != identity(cap)):
+                    or pin_identity(by_id.get(cap.id, cap)) != pin_identity(cap)):
                 continue
             valid.append(cap)
-        # Another action can pin/clear while discovery is awaiting I/O.
-        if self._pinned.get(task_id) is slot:
-            self._retain_complete(task_id, valid, self._pin_groups.get(task_id, ()))
+        # A foreground Prepare may update a binding while validation awaits I/O.
+        async with self.publication_lock(task_id):
+            return self.visible_pins(agent_id, task_id, valid, owners=owners, forbidden=forbidden)
 
     def clear_pins(self, task_id: str) -> None:
         """清掉该 task 的 pin。幂等（重复清、清不存在的 task 都安全）。
 
-        正常路径由 on_task_finished 调用。压缩续跑和重试保留同一任务的 pin。
+        正常路径由任务终态钩子或后台执行退出回调确认可以清理后调用。
+        压缩续跑和重试保留同一任务的 pin。
         绕开终态回调的异常路径可能留下残余，随会话缓存分区一起回收。
         """
         self._pinned.pop(task_id, None)
         self._pin_groups.pop(task_id, None)
+        self._restored_tasks.discard(task_id)
+        lock = self._publication_locks.get(task_id)
+        if lock is not None and not lock.locked():
+            self._publication_locks.pop(task_id, None)
 
-    def available(self, agent_id: str, task_id: str) -> list[Capability]:
-        """该 agent 在本 task 下的完整可用面：**全局控制工具 → per-agent 快照 → 本 task 的 pin**，
-        三段都已过本 agent 的模板禁用（全局那段靠 `_globals_for`，另两段在写入时就过了）。
-
-        顺序是刻意的，不是随手排的：它复刻改造前 `resolve_and_bind` 的 `builtin_caps + resolved`
-        ——控制工具在前，其余在后。活工具面就是拿这个列表去产 LLM 的 tools 数组，顺序一变，
-        tools 的 KV cache 前缀就跟着变一次；只换来源不换内容，就不该付那笔无谓的失效代价。
-        （所以**不能**直接复用 `get()`：它是 store-then-global 的相反顺序，且另有调用方
-        ——background observe / observe 取绑定清单——它们的顺序语义不该被这次改造牵动。）
-
-        `get()` 保持不含 pin，语义不变；pin 排在最末，是「运行期后加的」这一事实的自然体现。
-        """
-        store = self._store.get(agent_id, [])
-        seen: set[str] = set()
-        caps: list[Capability] = []
-        for cap in self._globals_for(agent_id) + list(store):
-            if cap.id in seen:
-                continue
-            seen.add(cap.id)
-            caps.append(cap)
-        if not task_id:
-            return caps
-        return caps + [c for c in self._pinned.get(task_id, []) if c.id not in seen and not self._forbids(agent_id, c)]
-
-    def get_by_id(self, agent_id: str, capability_id: str) -> Capability | None:
-        """按 id 查找。"""
-        for cap in self._store.get(agent_id, []):
-            if cap.id == capability_id:
-                return cap
-        return None
-
-    def evict(self, agent_id: str) -> None:
-        """per-agent 快照清理（runtime `_run_loop` 的 finally，**每个 run 一次**）。
-
-        **绝不碰 _pinned**：它按 task 存活，而同一个 task 可以跑多个 run（retry / resume）；
-        在这里连坐清 pin，agent 每次重试都得从零重新发现工具。清理出口见 clear_pins。
-        """
-        caps = self._store.pop(agent_id, [])
-        for cap in caps:
-            self._by_name.pop((agent_id, cap.name), None)
-            self._by_qualified.pop((agent_id, cap.qualified_name), None)
-
-    def get_by_kind(self, agent_id: str, kind: str) -> list[Capability]:
-        return [c for c in self._store.get(agent_id, []) if c.kind == kind]
-
-    def has_agent(self, agent_id: str) -> bool:
-        return agent_id in self._store
+    def available(self, agent_id: str, task_id: str, *, forbidden=None) -> list[Capability]:
+        """Return the visible task pins."""
+        policy = self._policy(agent_id, forbidden)
+        visible = [pin.capability for pin in self._pinned.get(task_id, ()) if pin.capability is not None
+                   and not pin.capability.matches_policy(policy)]
+        _, retained = self._complete_groups(visible, self._pin_groups.get(task_id, ()))
+        return [cap for cap in visible if cap.id in retained]
 
 
 @dataclass

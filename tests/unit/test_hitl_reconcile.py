@@ -57,7 +57,7 @@ async def test_reconcile_invokes_only_dangling_tool_calls() -> None:
         scope=sc, agent=SimpleNamespace(id="ag1"),
         task=SimpleNamespace(id="t1", status="ACTIVE"),
         session=SimpleNamespace(id="s1", tenant_id="default"),
-        extra={},                          # 无 template → resolve_and_bind 解析为空,不动 cache
+        extra={},
     )
     ctx = SimpleNamespace(memory=mem, provider_ctx=pctx, capability_gateway=gateway,
                           cancel_token=None, event_bus=_NullBus(), event_store=None,

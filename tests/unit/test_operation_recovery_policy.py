@@ -16,7 +16,9 @@ from tests.model_testkit import model_snapshot
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -130,7 +132,7 @@ async def _mk_fixture(policy="reviewed", *, invoked=True, finished=False, tool=N
                       provider_ctx=pctx, task_manager=_TM(bus),
                       event_store=event_store)
     cache = CapabilityCache()
-    cache.put("a1", [tool._cap()])
+    cache.pin("a1", "t1", [tool._cap()])
     gw = CapabilityGateway(capability_cache=cache, capability_providers=[tool],
                            memory=mem, event_bus=bus)
     ctx.capability_gateway = gw
@@ -148,6 +150,88 @@ async def _mk_fixture(policy="reviewed", *, invoked=True, finished=False, tool=N
 async def _tool_records(ctx, state):
     recs = await load_records(ctx.memory, state.scope, MemoryScope.TASK, ctx.provider_ctx)
     return [r for r in recs if r.role == "tool"]
+
+
+@pytest.mark.parametrize("prompt_format", ["references", "omitted", "legacy_blocks", "legacy_snapshot"])
+async def test_cold_reconcile_uses_original_request_references(prompt_format):
+    from ctx_weft.protocols.events import Event
+
+    class RoutedTool(_EffectTool):
+        def _cap(self):
+            return replace(super()._cap(), id="opaque:resource:execute", qualified_name="fx__act")
+
+    tool = RoutedTool("idempotent")
+    tool, store, _, state, ctx, op_id = await _mk_fixture(invoked=False, tool=tool)
+    ctx.capability_gateway._cache.clear_pins(state.task.id)
+    tool.retrieve = AsyncMock(side_effect=AssertionError("Reconcile must not retrieve"))
+    tool.get = AsyncMock(wraps=tool.get)
+    records = await load_records(ctx.memory, state.scope, MemoryScope.TASK, ctx.provider_ctx)
+    anchor = next(record.id for record in records if record.role == "assistant")
+    names = ["fx__act"] if prompt_format == "omitted" else ["fx__unavailable", "fx__act"]
+    refs = [{"provider": "fx", "id": "fx:unavailable"}, {"provider": "fx", "id": tool._cap().id}]
+    prompt = {"version": 1, "request_id": "request", "tool_names": names, "tools": refs}
+    if prompt_format.startswith("legacy"):
+        snapshot = {"version": 1, "tools": [{"name": name} for name in names], "capabilities": [
+            {"definition": {"kind": "tool", "id": ref["id"]},
+             "metadata": {"provider_name": ref["provider"], "capability_name": name}}
+            for ref, name in zip(refs, names, strict=True)]}
+        if prompt_format == "legacy_snapshot":
+            prompt = {"request_id": "request", "tool_names": names, "prompt_snapshot": snapshot}
+        else:
+            prompt = {**snapshot, "request_id": "request", "tool_names": names}
+    for position, kind, payload in (
+        (1, EventType.LLM_PROMPT_SENT, prompt),
+        (2, EventType.LLM_RESPONSE_FINISHED, {"request_id": "request", "memory_id": anchor,
+                                             "tool_calls": [{"id": op_id, "name": "fx__act"}]}),
+    ):
+        await append_one(store, Event(id=f"request-event-{position}", run_id="original-run",
+                                     sequence=position, timestamp=now_utc(), session_id=state.session.id,
+                                     task_id=state.task.id, agent_id=state.agent.id, type=kind, payload=payload))
+
+    outcome = await ReconcileStep().execute(state, ctx)
+
+    assert outcome.next_step == "prepare"
+    assert tool.executions == 1
+    assert tool.get.await_args.args[0] == (["fx:unavailable", tool._cap().id]
+                                         if prompt_format == "omitted" else [tool._cap().id])
+    tool.retrieve.assert_not_called()
+    assert [cap.id for cap in ctx.capability_gateway._cache.available(state.agent.id, state.task.id)] == [tool._cap().id]
+
+
+async def test_cold_started_reconcile_gets_invoked_capability_only():
+    tool, _, _, state, ctx, _ = await _mk_fixture(policy="idempotent")
+    ctx.capability_gateway._cache.clear_pins(state.task.id)
+    tool.get = AsyncMock(wraps=tool.get)
+    tool.retrieve = AsyncMock(side_effect=AssertionError("Reconcile must not retrieve"))
+
+    assert (await ReconcileStep().execute(state, ctx)).next_step == "prepare"
+    assert tool.executions == 1
+    assert tool.get.await_args.args[0] == [tool._cap().id]
+    tool.retrieve.assert_not_called()
+
+
+async def test_cold_legacy_reconcile_resolves_conventional_tool_without_request_references():
+    tool, _, _, state, ctx, _ = await _mk_fixture(invoked=False)
+    ctx.capability_gateway._cache.clear_pins(state.task.id)
+    tool.get = AsyncMock(wraps=tool.get)
+    tool.retrieve = AsyncMock(side_effect=AssertionError("Reconcile must not retrieve"))
+
+    assert (await ReconcileStep().execute(state, ctx)).next_step == "prepare"
+    assert tool.executions == 1
+    assert tool.get.await_args.args[0] == [tool._cap().id]
+    tool.retrieve.assert_not_called()
+
+
+async def test_finished_reconcile_needs_no_capability_lookup():
+    tool, _, _, state, ctx, _ = await _mk_fixture(finished=True)
+    ctx.capability_gateway._cache.clear_pins(state.task.id)
+    tool.get = AsyncMock(side_effect=AssertionError("A completed operation needs no capability"))
+    tool.retrieve = AsyncMock(side_effect=AssertionError("Reconcile must not retrieve"))
+
+    assert (await ReconcileStep().execute(state, ctx)).next_step == "prepare"
+    assert [record.content for record in await _tool_records(ctx, state)] == ["old result"]
+    tool.get.assert_not_called()
+    tool.retrieve.assert_not_called()
 
 
 # ── 分派矩阵 ──────────────────────────────────────────────────────────────────

@@ -40,9 +40,9 @@ import logging
 from ctx_weft.core.events.provider_emitter import provider_call
 from ctx_weft.core.assembler.prompts import runtime_prompt
 from ctx_weft.core.loop.driver import LoopContext, LoopState, Step, StepOutcome
-from ctx_weft.core.loop.steps._capabilities import resolve_and_bind
 from ctx_weft.core.utils.ids import is_internal_call_id
 from ctx_weft.protocols import load_records
+from ctx_weft.protocols.events import EventOrigin, EventReadProjection, EventType
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +63,6 @@ class ReconcileStep(Step):
         if gateway is None:
             raise RuntimeError("ReconcileStep requires a CapabilityGateway")
 
-        # reconcile 跑在 prepare 之前 → 须自行绑定 capability,否则 gateway.invoke 命中空 cache
-        # 找不到 dangling 工具（spec/07 §6 端到端缺陷修复）。
-        await resolve_and_bind(state, ctx)
-
         from ctx_weft.core.control.reducers import (
             CAP_FOLD_EVENT_TYPES,
             fold_operations,
@@ -79,17 +75,14 @@ class ReconcileStep(Step):
         # 没接事件库（宿主直构 / 测试替身）→ 空事实 → 一律按「无从判断」保守处理。
         facts: dict = {}
         if ctx.event_store is not None:
-            # **按 task 收窄**：这个折叠的量否则随会话的工具调用总数增长（实测 4000 次调用
-            # 的会话取回 8000 条 / 779ms / 24.4MB），而它要回答的只是本 task 那几个 dangling
-            # tool_call 跑过没有。收窄是精确的，不是截尾——dangling 调用必定属于本 task，而
-            # capability 事件带着 `task_id`（`make_event` 从 `LoopState` 取）。
-            #
-            # 为什么不能按「最近 N 条」截尾：漏掉一条 `CapabilityInvoked`，gateway 就以为那次
-            # 调用没跑过 → 静默重跑一个有副作用的工具。失败方向朝错的那边，所以不猜。
-            facts = fold_operations(await load_events_of_types(
-                ctx.event_store, state.scope.session_id, CAP_FOLD_EVENT_TYPES,
-                task_id=state.task.id))
+            for tc in dangling:
+                call_id = tc.get("id", "")
+                if is_internal_call_id(call_id):
+                    facts.update(fold_operations(await load_events_of_types(
+                        ctx.event_store, state.scope.session_id, CAP_FOLD_EVENT_TYPES,
+                        task_id=state.task.id, payload_equals=(("tool_call_id",), call_id))))
 
+        prompt = None
         for tc in dangling:
             if ctx.cancel_token is not None and ctx.cancel_token.is_cancelled:
                 ctx.cancel_token.raise_if_cancelled()
@@ -141,6 +134,10 @@ class ReconcileStep(Step):
 
             logger.info("ReconcileStep: handing %s (tool %s, invoked=%s) to gateway",
                         op_id, tc["name"], invoked)
+            needs_prompt = (not (f and f.capability_id) or (f and f.provider == "skill_executor") or
+                            tc["name"].startswith("skill_executor__"))
+            if needs_prompt and prompt is None:
+                prompt = await _original_prompt(state, ctx, tc)
             await gateway.invoke(
                 tool_name=tc["name"],
                 arguments=tc.get("input", {}) or {},
@@ -148,6 +145,7 @@ class ReconcileStep(Step):
                 ctx=ctx,
                 tool_call_id=tc["id"],
                 reentry=True,
+                recovery_prompt=prompt if needs_prompt else {},
             )
 
         return StepOutcome(next_step="prepare")
@@ -250,6 +248,60 @@ class ReconcileStep(Step):
             # 从事件补写时，内容里的图是**占位形态**（含完整 ref）。声明它们，否则
             # 下一轮 blob GC 会把这些没人认领的字节回收掉，占位就此取不回东西。
             blob_refs=placeholder_refs(content))
+
+async def _original_prompt(state, ctx, call) -> dict:
+    """Read the committed request that produced this assistant record."""
+    store = ctx.event_store
+    if store is None:
+        return {}
+    session_id = state.scope.session_id
+    tenant_id = ctx.provider_ctx.tenant_id or "default"
+    task_id, agent_id = state.scope.task_id, state.scope.agent_id
+
+    def in_scope(event):
+        return ((event.tenant_id or "default") == tenant_id
+                and event.task_id == task_id and event.agent_id == agent_id)
+
+    projection = EventReadProjection({EventType.LLM_RESPONSE_FINISHED: (
+        ("request_id",), ("tool_calls", "*", "id"), ("tool_calls", "*", "name"),
+    )})
+    replies = await store.read_range(
+        session_id, task_id=task_id, include_types=(EventType.LLM_RESPONSE_FINISHED,),
+        payload_equals=(("memory_id",), call["_record_id"]), projection=projection)
+    if not replies and is_internal_call_id(call["id"]):
+        # Older assistant records may predate the memory_id association.
+        last = await store.read_last_of_type(
+            session_id, EventType.LLM_RESPONSE_FINISHED, task_id=task_id,
+            origin=EventOrigin.LOOP_ACT, projection=projection)
+        if last is None:
+            last = await store.read_last_of_type(
+                session_id, EventType.LLM_RESPONSE_FINISHED, task_id=task_id, projection=projection)
+        replies = [last] if last is not None else []
+    matches = [row for row in replies if in_scope(row.event) and any(
+        isinstance(item, dict) and item.get("id") == call["id"] and item.get("name") == call["name"]
+        for item in (row.event.payload.get("tool_calls") or []))]
+    if not matches:
+        return {}
+    if len(matches) != 1:
+        return {"tools": []}
+    reply = matches[0]
+    request_id = reply.event.payload.get("request_id")
+    if not request_id or not reply.event.run_id:
+        return {}
+    prompts = await store.read_range(
+        session_id, task_id=task_id, run_id=reply.event.run_id,
+        through_position=reply.position - 1, include_types=(EventType.LLM_PROMPT_SENT,),
+        payload_equals=(("request_id",), request_id),
+        projection=EventReadProjection({EventType.LLM_PROMPT_SENT: (
+            ("version",), ("tools",), ("tool_names",), ("capabilities",), ("skill_name",), ("task_pins",),
+            ("prompt_snapshot", "version"), ("prompt_snapshot", "tools"),
+            ("prompt_snapshot", "capabilities"), ("prompt_snapshot", "skill_name"),
+        )}))
+    prompts = [row.event.payload for row in prompts if in_scope(row.event)]
+    if not prompts:
+        return {}
+    return prompts[0] if len(prompts) == 1 else {"tools": []}
+
 
 async def _dangling_tool_calls(memory, scope, provider_ctx) -> tuple[list[dict], set[str]]:
     """最近一个 assistant turn 里未完成的 tool_call（按逻辑身份判定）。

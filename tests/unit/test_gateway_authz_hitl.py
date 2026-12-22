@@ -128,7 +128,7 @@ def _make_gateway(authorizer, timeout_sec=None):
     waiter = HitlWaiter(registry, timeout_sec=timeout_sec)
     provider = _RecordingProvider()
     cache = CapabilityCache()
-    cache.put(_AGENT_ID, [_cap()])
+    cache.pin(_AGENT_ID, "tsk_1", [_cap()])
     gw = CapabilityGateway(
         capability_cache=cache,
         capability_providers=[provider],

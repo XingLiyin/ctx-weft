@@ -159,7 +159,7 @@ async def test_gateway_delegate_plan_still_eager_writes_envelope() -> None:
     mem = InMemoryMemoryProvider()
     cache = CapabilityCache()
     cap = ToolCapability(provider="control", id="control:delegate_plan", name="delegate_plan", description="plan")
-    cache.put("agt_1", [cap])
+    cache.pin("agt_1", "tsk_1", [cap])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[_PlanDispatchProvider()],
         memory=mem, event_bus=InProcessEventBus(),
@@ -197,7 +197,7 @@ async def test_gateway_delegate_task_defers_frame_to_finalize() -> None:
     mem = InMemoryMemoryProvider()
     cache = CapabilityCache()
     cap = ToolCapability(provider="control", id="control:delegate_task", name="delegate_task", description="dispatch")
-    cache.put("agt_1", [cap])
+    cache.pin("agt_1", "tsk_1", [cap])
     gw = CapabilityGateway(
         capability_cache=cache,
         capability_providers=[_DispatchProvider()],
@@ -272,7 +272,7 @@ async def test_gateway_silent_tool_writes_nothing_to_task_layer() -> None:
     cache = CapabilityCache()
     cap = ToolCapability(provider="control", id="control:report_observation",
                          name="report_observation", description="verdict")
-    cache.put("agt_1", [cap])
+    cache.pin("agt_1", "tsk_1", [cap])
     gw = CapabilityGateway(
         capability_cache=cache, capability_providers=[_AssessProvider()],
         memory=mem, event_bus=InProcessEventBus(),

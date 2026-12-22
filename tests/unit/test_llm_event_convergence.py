@@ -170,6 +170,28 @@ async def test_request_started_prompt_sent_response_finished_share_request_id():
 
 
 @pytest.mark.asyncio
+async def test_actor_prompt_captures_all_task_pins_including_non_tools():
+    from ctx_weft.core.capabilities.cache import CapabilityCache, pin_reference
+    from ctx_weft.protocols.capability import SkillCapability
+    from ctx_weft.providers.events import InMemoryEventStore
+
+    bus = _RecordingBus()
+    state = _make_state()
+    ctx = _make_ctx(bus)
+    ctx.event_store = InMemoryEventStore()
+    ctx.capability_cache = CapabilityCache()
+    skill = SkillCapability(id="skills:report", provider="skills", name="report", version="v1")
+    ctx.capability_cache.pin(state.agent.id, state.task.id, [skill])
+
+    await _run_llm_turn(state, ctx, scripted_inputs(SimpleNamespace(system="SYS", tools=[])), [], 1)
+
+    prompt = next(e.payload for e in bus.events if e.type == EventType.LLM_PROMPT_SENT)
+    assert prompt["tool_names"] == []
+    assert prompt["task_pins"] == [{"atomic": False, "capabilities": [pin_reference(skill)]}]
+    assert prompt["pin_snapshot_position"] == 0
+
+
+@pytest.mark.asyncio
 async def test_interrupted_and_resumed_runs_do_not_share_request_identity():
     from ctx_weft.protocols import LLMCallError, LLMChunk
 
@@ -310,11 +332,7 @@ async def _prepare_compact_transition(monkeypatch, *, llm=None):
     async def estimate(*args):
         return 90_000, True
 
-    async def capabilities(*args):
-        return []
-
     monkeypatch.setattr(PrepareStep, "_estimate_tokens", estimate)
-    monkeypatch.setattr("ctx_weft.core.loop.steps.prepare.resolve_and_bind", capabilities)
     from ctx_weft.core.loop.steps.compact import CompactStep
     return state, ctx, bus, StepDriver({"prepare": PrepareStep(), "compact": CompactStep()})
 
@@ -363,7 +381,9 @@ async def test_prepare_compact_transition_restores_origin_on_failure_or_cancel(m
     assert state.origin == EventOrigin.LOOP_COMPACT
     started = [e for e in bus.events if e.type == EventType.LLM_REQUEST_STARTED]
     assert len(started) == 1 and started[0].origin == EventOrigin.LOOP_COMPACT
-    assert not any(e.type == EventType.PREPARE_COMPLETED for e in bus.events)
+    completed = [e for e in bus.events if e.type == EventType.PREPARE_COMPLETED]
+    assert len(completed) == 1 and completed[0].origin == EventOrigin.LOOP_PREPARE
+    assert completed[0].sequence < started[0].sequence
 
 
 @pytest.mark.asyncio
@@ -516,6 +536,7 @@ async def test_observe_path_events_share_origin_and_request_id():
     bus = _RecordingBus()
     state = _make_state()
     state.origin = EventOrigin.LOOP_OBSERVE
+    state.extra["observe_id"] = "obs-foreground"
     ctx = _make_ctx(bus)
 
     await ObserveStep()._run_react(state, ctx, inputs=scripted_inputs(system="SYS", messages=[], tools=[], purpose="observe"), max_rounds=1, terminal_tool_name="report_observation")
@@ -533,6 +554,7 @@ async def test_observe_path_events_share_origin_and_request_id():
     assert rid
     assert all(e.payload["request_id"] == rid for e in five)
     assert all(e.origin == EventOrigin.LOOP_OBSERVE for e in five)
+    assert prompt_sent[0].payload["observe_id"] == "obs-foreground"
 
 
 @pytest.mark.asyncio
@@ -546,6 +568,7 @@ async def test_background_observe_path_events_share_origin_and_request_id():
     bus = _RecordingBus()
     state = _make_state()
     state.origin = EventOrigin.LOOP_BACKGROUND_OBSERVE
+    state.extra["observe_id"] = "obs-background"
     ctx = _make_ctx(bus)
 
     await ObserveStep()._run_react(state, ctx, inputs=scripted_inputs(system="SYS", messages=[], tools=[], purpose="observe"), max_rounds=1, terminal_tool_name="report_observation")
@@ -559,6 +582,7 @@ async def test_background_observe_path_events_share_origin_and_request_id():
     assert rid
     assert all(e.payload["request_id"] == rid for e in five)
     assert all(e.origin == EventOrigin.LOOP_BACKGROUND_OBSERVE for e in five)
+    assert next(e.payload for e in five if e.type == EventType.LLM_PROMPT_SENT)["observe_id"] == "obs-background"
 
     _OBSOLETE = {
         EventType.BACKGROUND_OBSERVE_REQUEST_STARTED, EventType.BACKGROUND_OBSERVE_PROMPT_SENT,
