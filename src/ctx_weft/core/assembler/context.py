@@ -68,6 +68,7 @@ class PromptContext:
     token_counts: dict[str, int] = field(default_factory=dict)
     appended_messages: list[dict] = field(default_factory=list)
     tools: list[dict] | None = None
+    capability_groups: list[dict] = field(default_factory=list)
     def __post_init__(self):
         if self.purpose not in {"act", "observe", "compact", "recognize_intent"}:
             raise ValueError(f"unsupported prompt purpose: {self.purpose!r}")
@@ -85,6 +86,7 @@ class PromptContext:
         self._capability_values = {}
         self._capability_owner = None
         self._capability_scope = None
+        self._from_payload = False
         self._skill_definition: dict | None = None
 
     @classmethod
@@ -171,7 +173,9 @@ class PromptContext:
         if payload.get("version") != 1:
             raise ValueError("unsupported prompt input version")
         names = {f.name for f in fields(cls) if not f.name.startswith("_")}
-        return cls(**{name: deepcopy(value) for name, value in payload.items() if name in names})
+        context = cls(**{name: deepcopy(value) for name, value in payload.items() if name in names})
+        context._from_payload = True
+        return context
 
     def for_request(self, appended_messages, tool_refs):
         if any(not isinstance(ref, dict) or set(ref) != {"provider", "id"}

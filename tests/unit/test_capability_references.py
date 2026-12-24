@@ -95,12 +95,37 @@ async def test_explicit_groups_share_an_owner_and_refresh_without_changing_refs(
     assert body.index("Inventory usage") < body.index("assets__write") < body.index("Ticket usage")
     assert "`assets__`" in body and "`test__`" not in body and "``" not in body
     assert [t.name for t in first.tools] == ["assets__read", "open", "assets__write"]
-    assert "Inventory usage" not in json.dumps(inputs.to_payload())
+    payload = inputs.for_request([], first.tool_refs).to_payload()
+    assert payload["capability_groups"] == [
+        {"provider": "test", "id": "a", "capability_ids": ["test:read", "test:write"]},
+        {"provider": "test", "id": "b", "capability_ids": ["test:open"]},
+    ]
+    serialized = json.dumps(payload)
+    assert "Inventory usage" not in serialized and "Ticket usage" not in serialized
+    assert "input_schema" not in serialized and '"signature"' not in serialized
     provider.capabilities[1].group = replace(tickets, description="Updated instructions")
     assert "Updated instructions" in text(await build_llm_request(ctx, state, inputs))
+    # Historical compilation still reads both group instructions and schemas from the Provider.
+    provider.capabilities[1].input_schema = {"properties": {"query": {"type": "string"}}}
+    historical = await ctx.assembler.compile(payload, template=state.extra["template"])
+    assert "Updated instructions" in text(historical) and "Ticket usage" not in text(historical)
+    assert "open(query?: str)" in text(historical)
+    assert historical.tools[1].input_schema == provider.capabilities[1].input_schema
+    legacy = {key: value for key, value in payload.items() if key != "capability_groups"}
+    assert "Updated instructions" in text(await ctx.assembler.compile(legacy, template=state.extra["template"]))
     provider.capabilities[2].group = replace(inventory, description="Conflict")
     with pytest.raises(ValueError, match="Inconsistent capability group"):
         await build_llm_request(ctx, state, inputs)
+
+    # References alone do not display an unavailable definition.
+    provider.capabilities = []
+    for trim in (True, False):
+        missing = await ctx.assembler.compile(payload, template=state.extra["template"], trim=trim)
+        assert "Inventory usage" not in text(missing) and "Ticket usage" not in text(missing)
+        assert "assets__write(" not in text(missing) and "open(query?: str)" not in text(missing)
+        assert missing.tools == []
+        assert {error["id"] for error in missing.capability_errors} == {
+            "test:read", "test:open", "test:write"}
 
 
 async def test_historical_compile_reads_current_definitions_and_skill_body():

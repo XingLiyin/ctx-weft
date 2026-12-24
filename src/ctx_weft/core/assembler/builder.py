@@ -151,6 +151,7 @@ def _capability_facts(context, purpose: str, capabilities=None) -> list[dict[str
     from ctx_weft.protocols.capability import qualify
 
     current_skill = context.skill_name
+    snapshots = {}
     blocks = [
         block for block in (context._capability_blocks if capabilities is None else capabilities)
         if purpose in block["definition"].get("purposes", ())
@@ -190,7 +191,13 @@ def _capability_facts(context, purpose: str, capabilities=None) -> list[dict[str
             if explicit and any(group[k] != v for k, v in info.items()):
                 raise ValueError(f"Inconsistent capability group {key!r}")
             group["entries"].append(item)
+            if explicit and not context._from_payload:
+                snapshot = snapshots.setdefault(key, dict(
+                    provider=provider, id=explicit["id"], capability_ids=[]))
+                snapshot["capability_ids"].append(cap["id"])
         sections.append(dict(kind=kind, ungrouped=ungrouped, groups=list(groups.values())))
+    if not context._from_payload:
+        context.capability_groups = list(snapshots.values())
     return sections
 
 
