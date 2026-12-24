@@ -21,6 +21,7 @@ from ctx_weft.core.loop.driver import LoopContext, LoopState, Step, StepOutcome,
 from ctx_weft.core.loop.task_memory_fold import (
     build_finish_slots,
 )
+from ctx_weft.core.models.discriminators import TaskErrorCode
 from ctx_weft.protocols.events import EventType
 from ctx_weft.core.orchestrator.task.disposition import RunOutcome, RunOutcomeKind
 from ctx_weft.core.utils.content import image_tokens
@@ -455,8 +456,8 @@ async def synthesize_cancel_closure(memory, session_id: str, task, provider_ctx,
          ①的父 scope（同 agent 共享 scope）。
       ③ 跨 agent 子任务 / root（`parent_task_id is None`）→ 在自己的 agent scope 合成 finish 对：
          `MemoryAddress(session_id, task.id, task.assigned_agent_id or task.creator_agent_id)`。
-    finish 对 `register_bg=False`：这不是正常 close 流程产生的，没有对应的后台 observe 会来替换它，
-    登记只会累积永不消费的状态（同熔断收尾路径的既有惯例）。
+    Agent/会话取消沿用固定取消回顾。Task 级取消先写 finish 标记，回顾由和
+    TaskCanceled 同批提交的后台 Observe 按同一任务的固定身份补齐。
     取消是粘滞终态：按 task 固定记录 ID，按持久化取消时间固定槽位时间；
     重放半写入的 finish 对或父 ack 时不追加新记录。
     """
@@ -464,8 +465,10 @@ async def synthesize_cancel_closure(memory, session_id: str, task, provider_ctx,
     cross_agent = bool(task.parent_task_id) and not same_agent
     is_own_root = (task.parent_task_id is None) or cross_agent
 
-    act_recap = runtime_prompt('cancelled_act_recap')
-    task_summary = runtime_prompt('cancelled_task_summary', reason=reason_text)
+    report_only = getattr(task, "error_code", None) == TaskErrorCode.BY_TASK_CANCEL
+    act_recap = "" if report_only else runtime_prompt('cancelled_act_recap')
+    task_summary = runtime_prompt('cancelled_task_summary', reason=reason_text,
+                                  describe_partial=not report_only)
     completed_at = _as_utc(task.finished_at or now_utc()).isoformat()
 
     if task.parent_task_id:
@@ -487,7 +490,7 @@ async def synthesize_cancel_closure(memory, session_id: str, task, provider_ctx,
         if same_agent:
             await _synthesize_dispatch_pair(
                 memory, parent_scope, task, act_recap, task_summary, "cancelled", provider_ctx,
-                operation_id=f"cancel:{task.id}",
+                operation_id=f"cancel:{task.id}", finish_only=report_only,
                 completed_at=completed_at,
             )
             return
@@ -499,7 +502,7 @@ async def synthesize_cancel_closure(memory, session_id: str, task, provider_ctx,
         )
         await _synthesize_dispatch_pair(
             memory, own_scope, task, act_recap, task_summary, "cancelled", provider_ctx,
-            operation_id=f"cancel:{task.id}",
+            operation_id=f"cancel:{task.id}", finish_only=report_only,
             completed_at=completed_at,
         )
 
@@ -508,7 +511,8 @@ async def _synthesize_dispatch_pair(memory, scope, task, act_recap: str, task_su
                                     outcome: str, provider_ctx, *,
                                     raw_fold_scope=None, final_reply: str = "", preserve_raw: bool | None = None,
                                     summary_available: bool | None = None,
-                                    operation_id: str = "", completed_at: str = "") -> None:
+                                    operation_id: str = "", completed_at: str = "",
+                                    finish_only: bool = False) -> None:
     """Persist finish slots with the original raw-retention policy.
 
     Background reports replace only a complete pair. No report is handed off
@@ -527,7 +531,7 @@ async def _synthesize_dispatch_pair(memory, scope, task, act_recap: str, task_su
         title=task.title or "", outcome=outcome, act_recap=act_recap,
         task_summary=task_summary, final_reply=embed_reply, base=base,
         tool_call_id=tool_call_id,
-        switched=getattr(task, "switch_requested", False),
+        switched=getattr(task, "switch_requested", False), lean=finish_only,
     )
     policy = {"preserve_raw": (raw_fold_scope is None and not final_reply) if preserve_raw is None else preserve_raw,
               "outcome": outcome, "slot_count": len(slots), "observe_id": operation_id,

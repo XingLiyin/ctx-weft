@@ -3,7 +3,7 @@
 {% macro continuation(ctx) -%}{% if ctx.needs_pointer %}{{ shared.capability_pointer() }}{% endif %}{%- endmacro %}
 
 {% macro boundary(kind) -%}
-{% if kind == "task_switch" %}用户已将旧目标切换为新任务。旧任务不会继续执行，新任务独立运行。{% elif kind in ("actor_done", "finish", "finish_park") %}执行者已给出收尾回复。{% elif kind == "context_limit" %}本段已达到上下文长度上限。{% elif kind == "dispatch" %}执行者派发了子任务；本任务挂起，等待子任务返回。{% elif kind == "interrupt" %}用户在本段执行途中打断了它。{% elif kind == "max_turns" %}本段已达到单段回合上限。{% elif kind == "mechanical" %}此前观察失败，任务已按兜底规则结束。{% elif kind == "plain_text" %}执行者用正文回复后把话语权交回给用户——用户正在等着。{% else %}执行者以收尾消息结束了本段。{% endif %}
+{% if kind == "task_switch" %}用户已将旧目标切换为新任务。旧任务不会继续执行，新任务独立运行。{% elif kind in ("actor_done", "finish", "finish_park") %}执行者已给出收尾回复。{% elif kind == "context_limit" %}本段已达到上下文长度上限。{% elif kind == "dispatch" %}执行者派发了子任务；本任务挂起，等待子任务返回。{% elif kind == "cancel_recap" %}用户已取消本任务。只总结实际执行过的工作、已有的部分结果和未完成的事项。本任务不会续跑。{% elif kind == "interrupt" %}用户在本段执行途中打断了它。{% elif kind == "max_turns" %}本段已达到单段回合上限。{% elif kind == "mechanical" %}此前观察失败，任务已按兜底规则结束。{% elif kind == "plain_text" %}执行者用正文回复后把话语权交回给用户——用户正在等着。{% else %}执行者以收尾消息结束了本段。{% endif %}
 {%- endmacro %}
 
 {% macro review_context(ctx) -%}

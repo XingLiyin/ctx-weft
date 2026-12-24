@@ -1005,6 +1005,15 @@ providers.register_capability(RemoteSkillCapabilityProvider(
 
 ## 控制面
 
+### 取消一个 Task
+
+```python
+accepted = await runtime.cancel_task(session_id, task_id)
+detail = (await runtime.get_task(session_id, task_id)).data
+```
+
+按指定 Task ID 停止任务树，保留 Session 和执行 Agent。返回 `True` 表示请求已受理或 Task 已取消。返回 `False` 表示 Task 已成功或失败，或正在写入不可打断的收尾结果。调度器可以在 `status == "CANCELED"` 且 `finalized` 后复用同一个 Agent。已提交的对话和工具记录仍可召回。SDK 在任务停止后一起提交取消终态和后台回顾请求。停止到终态提交前发生崩溃时，进程内取消请求随进程丢失。
+
 ### 取消正在运行的 session
 
 ```python

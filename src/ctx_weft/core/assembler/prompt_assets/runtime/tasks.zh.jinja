@@ -17,8 +17,8 @@
 任务在完成前被取消。
 {%- endmacro %}
 
-{% macro cancelled_task_summary(reason) -%}
-已取消（{{ reason }}）——没有产生最终输出；实际执行的只有上面的部分过程。
+{% macro cancelled_task_summary(reason, describe_partial=true) -%}
+已取消（{{ reason }}）——没有产生最终输出{% if describe_partial %}；实际执行的只有上面的部分过程{% endif %}。
 {%- endmacro %}
 
 {% macro threshold_subtask_cancelled(ref) -%}

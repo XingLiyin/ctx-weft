@@ -278,7 +278,7 @@ def _prompt_facts(context, records=None, template=None, *, capabilities=None,
         boundary = context.observe_boundary or "normal"
         supported_boundaries = {
             "actor_done", "finish", "finish_park", "normal", "plain_text",
-            "max_turns", "context_limit", "interrupt", "dispatch", "mechanical", "task_switch",
+            "max_turns", "context_limit", "interrupt", "dispatch", "mechanical", "task_switch", "cancel_recap",
         }
         ref = task_label_parts(task.get("id", ""), title, raw_prompt) if task.get("id") else ""
         outputs = task_content("outputs")

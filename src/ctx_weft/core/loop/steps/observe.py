@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+CANCEL_RECAP = "cancel_recap"
 CLOSE_BOUNDARIES = {"finish", "normal"}
 JUDGING_BOUNDARIES = {"plain_text", "finish_park", "task_switch"}
 
@@ -119,6 +120,8 @@ class ObserveStep(Step):
         await begin(state, ctx, boundary, judge_task)
         completion = state.extra.get("observe_completion")
         decision = completion.get("disposition") if completion else None
+        if background and boundary == CANCEL_RECAP and state.task.status == "CANCELED":
+            return await self._cancel_recap(state, ctx, completion)
         if state.task.status == "CANCELED":
             if not completion:
                 await complete(state, ctx, ObservationResult(), accepted=False, action="keep_raw")
@@ -225,6 +228,9 @@ class ObserveStep(Step):
                                          forbidden=forbidden)
             state.extra["bound_capabilities"] = current
             bound = [cap for cap in current if pin_identity(cap) in refs and "observe" in cap.purposes]
+            if boundary == CANCEL_RECAP:
+                bound = [cap for cap in bound if cap.qualified_name == REPORT_OBSERVATION_NAME]
+                state.extra["observe_capability_refs"] = {pin_identity(cap) for cap in bound}
         extra = {"observe_boundary": boundary,
                  "observe_index": execution.options.get("observe_index"),
                  "observe_act_turns": execution.options.get("act_turns"),
@@ -628,6 +634,35 @@ class ObserveStep(Step):
             "layer": "task",
             "trigger": "observe_retry",
         }))
+
+    async def _cancel_recap(self, state, ctx, completion):
+        if completion is None:
+            from ctx_weft.protocols import MemoryKind
+
+            records = await context_records(state, ctx) or []
+            has_work = any(record.role in {"assistant", "tool"} or record.kind != MemoryKind.CONVERSATION_TURN
+                           for record in records)
+            report = await self._observe(state, ctx, [], False, CANCEL_RECAP) if has_work else ObservationResult()
+            await complete(state, ctx, report, action="recap" if report.act_recap.strip() else "keep_raw")
+        else:
+            report = restore_result(completion)
+        if report.act_recap.strip():
+            registry = StepDriver.for_context(ctx).executions
+            async with registry.task_guard(state.task.id, "finish_report"):
+                target = await find_finish_target(ctx.memory, ctx.provider_ctx, state.scope, state.task.id)
+                if target is not None:
+                    scope, group, policy = target
+                    observe_id = state.extra["observe_id"]
+                    if policy.get("outcome") == "cancelled" and policy.get("observe_id") == observe_id:
+                        finish = runtime_prompt("cancelled_task_summary",
+                                                reason=state.task.error or "cancelled", describe_partial=False)
+                        await replace_finish_report(
+                            ctx.memory, ctx.provider_ctx, scope, state.task.id, group, report.act_recap,
+                            finish, "cancelled", state.task.title or "",
+                            operation_id=observe_id, allow_missing_recap=True,
+                        )
+        await applied(state, ctx, reason="cancel_recap")
+        return self._outcome(report)
 
     async def _execute_background(self, state, ctx, boundary, judging):
         async with AsyncExitStack() as stack:

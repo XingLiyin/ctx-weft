@@ -16,6 +16,7 @@ from typing import Any
 from ctx_weft.core.control.types import AgentView, RunStateView, SessionView, TaskView
 from ctx_weft.core.hitl.registry import HITL_STAGE_AUTHZ, HITL_STAGE_TOOL, PendingHitl
 from ctx_weft.core.hitl.snapshot import HitlSnapshot
+from ctx_weft.core.models.discriminators import TaskErrorCode
 from ctx_weft.core.models.status import TERMINAL_TASK_STATUSES, TaskStatus
 from ctx_weft.core.models.task import default_port_for
 from ctx_weft.protocols.content import content_from_jsonable, content_to_jsonable
@@ -176,7 +177,8 @@ def prune_view_for_snapshot(view: RunStateView) -> RunStateView:
         while task is not None and task.parent_task_id and task.parent_task_id not in seen:
             seen.add(task.parent_task_id)
             task = view.tasks.get(task.parent_task_id)
-            if task is not None and (task.error or "").startswith(AGENT_CANCEL_REASON):
+            if task is not None and (task.error_code == TaskErrorCode.BY_TASK_CANCEL or
+                                     (task.error or "").startswith(AGENT_CANCEL_REASON)):
                 keep_full.add(task.id)
 
     dep_ids: set[str] = set()
@@ -1432,6 +1434,8 @@ def _apply(view: RunStateView, ev: Event) -> None:
                 if msg and not explicit_cancel:
                     task.error = msg
             elif t == EventType.TASK_CANCELED:
+                if p.get("error_code") == TaskErrorCode.BY_TASK_CANCEL:
+                    task.outputs = None
                 task.finalized = False
                 task.finished_at = (datetime.fromisoformat(p["finished_at"])
                                     if p.get("finished_at") else ev.timestamp)

@@ -26,7 +26,7 @@ from ctx_weft.core.models.errors import (
 )
 from ctx_weft.core.models.task import PORT_MAIN, PORT_NONE, NormalTaskSettings
 from ctx_weft.core.runtime import SessionStartParams
-from ctx_weft.protocols import MemoryAddress, MemoryEventType, ProviderContext
+from ctx_weft.protocols import MemoryAddress, MemoryEventType, MemoryScope, ProviderContext
 from ctx_weft.protocols.events import EventType
 from ctx_weft.providers.llm.adapters.mock import MockLLMAdapter, MockResponse
 from ctx_weft.providers.memory.in_memory import InMemoryMemoryProvider
@@ -571,6 +571,76 @@ async def test_dispatch_into_a_container_session_runs(onto_root: bool):
     task = rt._task_managers[sh.session_id].get_task(h.task_id)
     assert task.status == "FINISHED", "接好了 runner 才跑得起来；没接就会静默搁浅在 PENDING"
     assert (h.agent_id == sh.root_agent_id) is onto_root
+
+
+async def test_cancel_queued_task_keeps_root_and_does_not_close_a_later_task():
+    rt, sh, events = await _container()
+    tm = rt._task_managers[sh.session_id]
+    tm._max_concurrent = 0
+    first = await rt.dispatch_task(sh.session_id, "never executed", agent_id=sh.root_agent_id, unattended=True)
+    assert await rt.cancel_task(sh.session_id, first.task_id, reason="scheduled stop")
+    await first.wait_for_finish(timeout=10)
+    old = (await rt.get_task(sh.session_id, first.task_id)).data
+    assert old.status == "CANCELED" and old.finalized
+    assert old.error == "scheduled stop"
+    assert not tm._pending_task_cancels
+    assert not hasattr(old, "cancel_requested")
+    memory = rt.providers.get_memory()
+    ctx = ProviderContext(session_id=sh.session_id, tenant_id="default")
+    ids = await memory.load_view_ids(
+        MemoryAddress(session_id=sh.session_id, agent_id=sh.root_agent_id), MemoryScope.AGENT, ctx,
+    )
+    records = await memory.read_records(ids, ctx)
+    assert len(records) == 1
+    assert all(record.metadata["finish_policy"]["outcome"] == "cancelled" for record in records)
+    assert all("never executed" not in record.content for record in records)
+
+    second = await rt.dispatch_task(sh.session_id, "next", agent_id=sh.root_agent_id, unattended=True)
+    assert await rt.cancel_task(sh.session_id, first.task_id, reason="duplicate stop")
+    assert (await rt.get_task(sh.session_id, second.task_id)).data.status != "CANCELED"
+    tm._max_concurrent = 1
+    await tm.drain()
+    await second.wait_for_finish(timeout=10)
+    task = (await rt.get_task(sh.session_id, second.task_id)).data
+    assert task.status == "FINISHED" and task.assigned_agent_id == sh.root_agent_id
+    assert not await rt.cancel_task(sh.session_id, second.task_id)
+    canceled, = [e for e in events if e.type == EventType.TASK_CANCELED and e.task_id == first.task_id]
+    assert canceled.payload["reason"] == "scheduled stop"
+    requests = [e for e in events if e.type == EventType.OBSERVE_REQUESTED and e.task_id == first.task_id]
+    assert len(requests) == 1 and requests[0].payload["boundary"] == "cancel_recap"
+    assert not any(e.type == EventType.AGENT_TERMINATED for e in events)
+
+
+async def test_cancel_task_retry_keeps_first_reason_until_terminal_commit(monkeypatch):
+    rt, sh, events = await _container()
+    tm = rt._task_managers[sh.session_id]
+    tm._max_concurrent = 0
+    handle = await rt.dispatch_task(sh.session_id, "queued", agent_id=sh.root_agent_id, unattended=True)
+    task = tm.get_task(handle.task_id)
+    initial_status = task.status
+    assert task.id not in tm.running_task_ids()
+
+    async def unavailable(*args):
+        raise RuntimeError("Observe inputs unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rt, "_cancel_observe_intent", unavailable)
+        with pytest.raises(RuntimeError, match="Observe inputs unavailable"):
+            await rt.cancel_task(sh.session_id, handle.task_id, reason="first stop")
+
+    assert task.status == initial_status and task.error is None
+    assert tm._pending_task_cancels == {task.id: "first stop"}
+    assert not any(e.task_id == task.id and e.type in (EventType.TASK_CANCELED, EventType.OBSERVE_REQUESTED)
+                   for e in events)
+
+    assert await rt.cancel_task(sh.session_id, task.id, reason="retried stop")
+    await handle.wait_for_finish(timeout=10)
+    canceled, requested = [e for e in events if e.task_id == task.id
+                           and e.type in (EventType.TASK_CANCELED, EventType.OBSERVE_REQUESTED)]
+    assert canceled.type == EventType.TASK_CANCELED and canceled.payload["reason"] == "first stop"
+    assert requested.type == EventType.OBSERVE_REQUESTED and requested.payload["boundary"] == "cancel_recap"
+    assert task.status == "CANCELED" and task.error == "first stop"
+    assert not tm._pending_task_cancels
 
 
 @pytest.mark.asyncio

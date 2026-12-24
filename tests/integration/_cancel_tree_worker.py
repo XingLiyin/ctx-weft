@@ -43,6 +43,10 @@ class TreeLLM(_FinishEveryTaskLLM):
         if "control__update_task_metadata" in names:
             return super().complete(request, stream)
         if "control__report_observation" in names:
+            prompt = "\n".join([request.system or "", *(str(message.content) for message in request.messages)])
+            if "The user cancelled this task." in prompt:
+                return self._stream(MockResponse(tool_calls=[ToolCall(id=self._id("cancel-recap"),
+                    name="control__report_observation", arguments={"act_recap": "CANCEL RECAP FROM MODEL"})]), request)
             async def report():
                 await self.release_reports.wait()
                 async for chunk in self._stream(MockResponse(tool_calls=[ToolCall(id=self._id("obs"),
@@ -90,7 +94,7 @@ def make_tree_runtime(store, memory, recovering=False, mechanical=False):
     return rt, llm
 
 
-async def worker(path, cut, recovering=False):
+async def worker(path, cut, recovering=False, task_api=False):
     async with open_sqlite_event_store(path / "events.db") as store:
         async with open_sqlite_memory(path / "memory.db") as memory:
             rt, llm = make_tree_runtime(store, memory, recovering=recovering)
@@ -104,6 +108,8 @@ async def worker(path, cut, recovering=False):
             async def append(sid, bid, events, *args, **kwargs):
                 nonlocal failed
                 for e in events:
+                    if e.type == "ObserveRequested" and e.payload.get("boundary") == "cancel_recap":
+                        assert any(other.type == "TaskCanceled" and other.task_id == e.task_id for other in events)
                     if e.type == "AgentTerminated" and root_agent is not None:
                         assert e.agent_id == root_agent, "cancel_agent attempted to terminate a descendant agent"
                     failure_kind = {
@@ -123,6 +129,10 @@ async def worker(path, cut, recovering=False):
                 for e in events:
                     if cut == "agent_terminated" and e.type == "AgentTerminated" and e.payload.get("reason", "").startswith("cancel_agent:"):
                         os._exit(73)
+                    if (cut == "cancel_observe_completed" and e.type == "ObserveCompleted"
+                            and e.task_id == root_task and e.payload.get("action") == "recap"
+                            and e.payload.get("observe_id") == f"cancel:{root_task}"):
+                        os._exit(73)
                     if e.type == "TaskCanceled":
                         if cut == "root_canceled" and e.task_id == root_task:
                             os._exit(73)
@@ -135,7 +145,8 @@ async def worker(path, cut, recovering=False):
             original_ingest = memory.ingest
             async def ingest(event, ctx):
                 result = await original_ingest(event, ctx)
-                if cut == "cancel_slot" and event.metadata.get("finish_policy", {}).get("outcome") == "cancelled":
+                if (cut == "cancel_slot" and event.metadata.get("finish_policy", {}).get("outcome") == "cancelled"
+                        and (not task_api or event.metadata.get("origin_task_id") == root_task)):
                     os._exit(73)
                 return result
             memory.ingest = ingest
@@ -170,17 +181,32 @@ async def worker(path, cut, recovering=False):
             queued_status = tm.get_task(queued.task_id).status
             assert queued.task_id not in tm.running_task_ids()
             assert rt._agent_lifecycle_manager.record_of(handle.agent_id).current_task_id == root_task, (rt._agent_lifecycle_manager.record_of(handle.agent_id), [(t.id,t.status,t.user_prompt,t.parent_task_id,t.assigned_agent_id) for t in tm.all_tasks()])
+            tree_tasks = [t for t in tm.all_tasks() if str(t.user_prompt).startswith("TREE")]
+            original_errors = {task.id: task.error for task in tree_tasks}
             signals = []
             original_cancel = rt._cancel_run_token
             def signal(sid, tid):
                 signals.append(tid)
-                return original_cancel(sid, tid)
+                if task_api:
+                    assert tm._pending_task_cancels == {root_task: "cancel tree"}
+                    task = tm.get_task(tid)
+                    assert task.status == "ACTIVE" and task.error == original_errors[tid]
+                    assert not hasattr(task, "cancel_reason")
+                accepted = original_cancel(sid, tid)
+                if task_api and accepted:
+                    assert rt._run_tokens[sid][tid].cancel.is_cancelled
+                if cut == "stop_signal":
+                    assert accepted
+                    os._exit(73)
+                return accepted
             rt._cancel_run_token = signal
             original_agent_status = rt._agent_lifecycle_manager.status_of(root_agent)
-            tree_tasks = [t for t in tm.all_tasks() if str(t.user_prompt).startswith("TREE")]
             child_task = next(t.id for t in tree_tasks if str(t.user_prompt) == "TREE CHILD")
             try:
-                await rt.cancel_agent(handle.agent_id, reason="cancel tree")
+                if task_api:
+                    assert await rt.cancel_task(handle.session_id, handle.task_id, reason="cancel tree")
+                else:
+                    await rt.cancel_agent(handle.agent_id, reason="cancel tree")
             except PersistenceUnavailableError:
                 assert failed and rt.storage_health("tree-session") is not None
                 rows = await store.read_range("tree-session")
@@ -224,7 +250,12 @@ async def worker(path, cut, recovering=False):
             assert lm.status_of(queued.agent_id) == "idle"
             rows = await store.read_range("tree-session")
             terminated = [r.event.agent_id for r in rows if r.event.type == "AgentTerminated"]
-            assert terminated == [root_agent]
+            assert terminated == ([] if task_api else [root_agent])
+            if task_api:
+                assert signals and not tm._pending_task_cancels
+                assert tm.get_task(root_task).error == "cancel tree"
+                assert lm.status_of(root_agent) == "idle"
+                lm.assert_can_receive(root_agent)
             for task in tree_tasks:
                 if task.assigned_agent_id != root_agent:
                     assert lm.status_of(task.assigned_agent_id) == "idle"
@@ -233,4 +264,5 @@ async def worker(path, cut, recovering=False):
 
 
 if __name__ == "__main__":
-    asyncio.run(worker(Path(sys.argv[1]), sys.argv[2], recovering="recover" in sys.argv[3:]))
+    asyncio.run(worker(Path(sys.argv[1]), sys.argv[2],
+                       recovering="recover" in sys.argv[3:], task_api="task-api" in sys.argv[3:]))

@@ -118,6 +118,9 @@ class TaskManager:
         #: 那个集合是 `_fire_session_done` 要 gather 的，把一个最长 120s 的定时器放进去
         #: 等于让会话收尾等它。取消由 `cancel_all` 显式做，协程自己醒来后也三重自检。
         self._autonomous_requeue_timers: dict[str, asyncio.Task] = {}
+        # Explicit task cancellations accepted in this process, until a terminal outcome commits.
+        self._pending_task_cancels: dict[str, str] = {}
+        self._cancel_observes: dict[str, dict] = {}
         self._queue: TaskQueue = TaskQueue()
         self._finalized_writes: dict[str, int] = {}
         self._finalized_changed = asyncio.Event()
@@ -1229,7 +1232,7 @@ class TaskManager:
             if task is not None and (outcome.kind is RunOutcomeKind.CANCELED or (
                     cancel_reason and task.status not in _TERMINAL_STATUSES)):
                 # Cancellation can arrive after the run's last checkpoint (even
-                # during RunFinished delivery). Its durable tree marker outranks
+                # during RunFinished delivery). The task-tree cancellation outranks
                 # a stale completed/continue disposition from that run.
                 canceled = RunOutcome(kind=RunOutcomeKind.CANCELED)
                 payload = dict(disposition_for(canceled, retry_count=task.retry_count,
@@ -1478,7 +1481,8 @@ class TaskManager:
         # Durable task cancellation owns its closure, regardless of the entry point.
         roots = {task.id: task.error for task in self._tasks.values()
                  if task.status not in ("FINISHED", "FAILED")
-                 and (task.error or "").startswith(AGENT_CANCEL_REASON)}
+                 and (task.error_code == TaskErrorCode.BY_TASK_CANCEL
+                      or (task.error or "").startswith(AGENT_CANCEL_REASON))}
         for tid, reason in roots.items():
             await self.cancel_task_tree(tid, reason)
         for task in list(self._tasks.values()):
@@ -1526,6 +1530,8 @@ class TaskManager:
                 continue
             task.status, task.finished_at = persisted.status, persisted.finished_at
             task.error, task.finalized = persisted.error, persisted.finalized
+            task.error_code = persisted.error_code
+            self._pending_task_cancels.pop(task.id, None)
             if task.status == "CANCELED" or task.id in self._running_tasks:
                 await self.on_task_finished(task.id, task.status)
             elif self._hooks.confirm_task_settled is not None:
@@ -1622,7 +1628,9 @@ class TaskManager:
         task = self._tasks.get(task_id)
         while task is not None and task.id not in seen:
             seen.add(task.id)
-            if (task.error or "").startswith(AGENT_CANCEL_REASON):
+            if task.id in self._pending_task_cancels:
+                return self._pending_task_cancels[task.id]
+            if task.error_code == TaskErrorCode.BY_TASK_CANCEL or (task.error or "").startswith(AGENT_CANCEL_REASON):
                 return task.error
             task = self._tasks.get(task.parent_task_id)
         return ""
@@ -1655,7 +1663,8 @@ class TaskManager:
                 await self._hooks.tree_cancel_finalizer([task], reason)
                 await self._emit(EventType.TASK_FINALIZED, task_id=task.id,
                     payload={"task_id": task.id, "outcome": "cancelled",
-                             "outputs": {"output": "", "summary": ""}, "error": reason})
+                             "outputs": {"output": "", "summary": ""}, "error": reason,
+                             "finished_at": task.finished_at.isoformat() if task.finished_at else None})
                 task.finalized = True
 
     async def _confirm_task_submission(self, task_id):
@@ -1679,6 +1688,10 @@ class TaskManager:
                 task.status = persisted.status
                 task.finished_at = persisted.finished_at
                 task.error = persisted.error
+                task.outputs = persisted.outputs
+                task.error_code = persisted.error_code
+                self._pending_task_cancels.pop(task.id, None)
+                self._pending_batches.pop(("task_cancel", task.id), None)
                 task.finalized = finalized
                 if task.status == "CANCELED" and self._hooks.confirm_task_settled is not None:
                     await self._hooks.confirm_task_settled(task)
@@ -1688,18 +1701,67 @@ class TaskManager:
         canceled_at = now_utc()
         if payload.get("reason"):
             payload = {**payload, "finished_at": canceled_at.isoformat()}
-        event = await self._emit(EventType.TASK_CANCELED, task_id=task.id, payload=payload, committed=True)
-        canceled_at = datetime.fromisoformat(event.payload["finished_at"]) if event.payload.get("finished_at") else event.timestamp
+        if task.id in self._pending_task_cancels:
+            key = ("task_cancel", task.id)
+            events = self._pending_batches.get(key)
+            if events is None:
+                events = tuple(await self._task_cancel_events(task, payload, canceled_at))
+                self._pending_batches[key] = events
+            if self._event_bus is not None:
+                await self._event_bus.emit_batch(events)
+            self._pending_batches.pop(key, None)
+            event = events[0]
+        else:
+            event = await self._emit(EventType.TASK_CANCELED, task_id=task.id, payload=payload, committed=True)
+        self._apply_canceled_task(task, event)
+
+    def _apply_canceled_task(self, task, event):
+        payload = event.payload
         task.status = "CANCELED"
-        task.finished_at = canceled_at
+        task.finished_at = (datetime.fromisoformat(payload["finished_at"])
+                            if payload.get("finished_at") else event.timestamp)
         task.error = payload.get("reason") or payload.get("error_message") or task.error
+        if payload.get("error_code") == TaskErrorCode.BY_TASK_CANCEL:
+            task.error_code = TaskErrorCode.BY_TASK_CANCEL
+            task.outputs = None
+        self._pending_task_cancels.pop(task.id, None)
         task.finalized = False
 
+    async def _task_cancel_events(self, task, payload, canceled_at):
+        address = dict(session_id=self._session_id, task_id=task.id,
+                       tenant_id=self._session.tenant_id if self._session else "default",
+                       agent_id=self._agent_id_of(task.id), origin=_ORIGIN)
+        reason = self._pending_task_cancels.get(task.id)
+        if reason is not None:
+            payload = {**payload, "reason": reason, "error_code": TaskErrorCode.BY_TASK_CANCEL}
+        events = [new_event(EventType.TASK_CANCELED, **address, payload=payload)]
+        if reason is not None and self._hooks.cancel_observe_intent is not None:
+            intent = await self._hooks.cancel_observe_intent(task, canceled_at)
+            if intent is not None:
+                events.append(new_event(EventType.OBSERVE_REQUESTED, **address, payload=intent))
+                self._cancel_observes[task.id] = intent
+        return events
+
     async def cancel_task_tree(self, task_id: str, reason: str, *, before_cancel=None,
-                               current_agent_id: str | None = None) -> list[str]:
+                               current_agent_id: str | None = None,
+                               record_request: bool = False) -> list[str]:
         """Cancel one task subtree, independently of its executing agents."""
         return await self._cancel_task_trees([task_id], reason, before_cancel=before_cancel,
-                                             current_agent_id=current_agent_id)
+                                             current_agent_id=current_agent_id,
+                                             record_request=record_request)
+
+    async def _request_task_cancel(self, task_id: str, reason: str) -> bool:
+        task = self._tasks[task_id]
+        if task.status in _TERMINAL_STATUSES:
+            return task.status == "CANCELED"
+        if task_id in self._pending_task_cancels:
+            return True
+        if not self._dispatch_is_live(task_id):
+            await self._confirm_task_submission(task_id)
+        if task.status in _TERMINAL_STATUSES:
+            return task.status == "CANCELED"
+        self._pending_task_cancels[task_id] = reason
+        return True
 
     async def cancel_session_agent_tasks(self, agent_id: str, reason: str, *, before_cancel=None,
                                          _admitted: bool = False) -> list[str]:
@@ -1712,7 +1774,7 @@ class TaskManager:
                                              before_cancel=before_cancel, _admitted=_admitted)
 
     async def _cancel_task_trees(self, roots, reason, *, agent_id=None, before_cancel=None,
-                                 current_agent_id=None, _admitted=False):
+                                 current_agent_id=None, _admitted=False, record_request=False):
         """Commit cancellation before removing tasks; derive retries from task state."""
         def collect_targets():
             targets, seen = [], set()
@@ -1750,12 +1812,20 @@ class TaskManager:
                     if _admitted:
                         continue  # A writer began during lock acquisition; join outside the lock.
                     return []
+                if record_request:
+                    root_id = roots[0]
+                    if not await self._request_task_cancel(root_id, reason):
+                        return []
+                    reason = self._pending_task_cancels.get(root_id) or self._tasks[root_id].error or reason
                 if before_cancel is not None:
                     await before_cancel()
                 targets = collect_targets()
                 for tid in targets:
                     task = self._tasks.get(tid)
-                    if task is not None and task.status not in _TERMINAL_STATUSES:
+                    timer = self._autonomous_requeue_timers.get(tid)
+                    if timer is not None and timer is not asyncio.current_task():
+                        timer.cancel()
+                    if not record_request and task is not None and task.status not in _TERMINAL_STATUSES:
                         # Preserve the accepted agent/tree scope during queue cleanup.
                         task.error = self._task_tree_cancel_reason(tid) or reason
                     if task is not None and self._dispatch_is_live(tid) and task.status in ("ACTIVE", "CANCELED"):
@@ -1785,32 +1855,30 @@ class TaskManager:
                         if persisted is not None and persisted.status in _TERMINAL_STATUSES:
                             task.status, task.finished_at = persisted.status, persisted.finished_at
                             task.error, task.finalized = persisted.error, persisted.finalized
+                            task.error_code, task.outputs = persisted.error_code, persisted.outputs
+                            self._pending_task_cancels.pop(tid, None)
                             if self._hooks.confirm_task_settled:
                                 await self._hooks.confirm_task_settled(task)
                         if task.status not in _TERMINAL_STATUSES:
-                            pending_events.append(new_event(EventType.TASK_CANCELED,
-                                session_id=self._session_id,
-                                tenant_id=self._session.tenant_id if self._session else "default",
-                                origin=_ORIGIN, task_id=tid, agent_id=self._agent_id_of(tid),
-                                payload={"reason": reason, "finished_at": now_utc().isoformat()}))
+                            canceled_at = now_utc()
+                            pending_events.extend(await self._task_cancel_events(
+                                task, {"reason": reason, "finished_at": canceled_at.isoformat()}, canceled_at))
                     events = tuple(pending_events)
                     self._pending_batches[key] = events
                 confirmed = False
-                if events and self._hooks.read_task_state:
-                    states = [await self._hooks.read_task_state(e.task_id) for e in events]
+                terminal_events = [e for e in events if e.type == EventType.TASK_CANCELED]
+                if terminal_events and self._hooks.read_task_state:
+                    states = [await self._hooks.read_task_state(e.task_id) for e in terminal_events]
                     confirmed = all(t is not None and t.status == "CANCELED" for t in states)
                     if confirmed and self._hooks.confirm_task_settled:
                         # Repair derived settlement before advancing to a later
                         # lifecycle event; the original subscriber may have failed.
-                        for event in events:
+                        for event in terminal_events:
                             await self._hooks.confirm_task_settled(self._tasks[event.task_id])
                 if events and not confirmed and self._event_bus is not None:
                     await self._event_bus.emit_batch(events)
-                for event in events:
-                    task = self._tasks[event.task_id]
-                    task.status, task.error = "CANCELED", event.payload["reason"]
-                    task.finished_at = datetime.fromisoformat(event.payload["finished_at"])
-                    task.finalized = False
+                for event in terminal_events:
+                    self._apply_canceled_task(self._tasks[event.task_id], event)
                 self._pending_batches.pop(key, None)
                 for tid in targets:
                     task = self._tasks.get(tid)
@@ -2178,8 +2246,9 @@ class TaskManager:
             if task is None or task.status != "INTERRUPTED":
                 return
             async with self._lock:
-                if task_id in self._running_tasks:
-                    return          # 已经被别的路径派发了
+                if (task.status != "INTERRUPTED" or self.is_task_tree_canceled(task_id)
+                        or task_id in self._running_tasks):
+                    return
                 if any(e.task_id == task_id for e in self._queue.peek_all()):
                     return          # 已经在队列里
                 task.interrupt_requeue_count += 1
@@ -2262,6 +2331,9 @@ class TaskManager:
                     return
                 # Keep dispatch ownership if finalization fails or loses its receipt.
                 await self._finalize_tree_cancellations([task], task.error or "cancelled")
+                intent = self._cancel_observes.pop(task_id, None)
+                if intent is not None and self._hooks.start_cancel_observe is not None:
+                    await self._hooks.start_cancel_observe(task, intent)
                 await self._on_task_finished(task_id, status)
             return
         await self._on_task_finished(task_id, status)

@@ -41,6 +41,7 @@ class CancelReason(StrEnum):
 class TaskErrorCode(StrEnum):
     """task 结局码。异常派生的码走 `CtxWeftError.code`，不在此列。"""
 
+    BY_TASK_CANCEL = "TASK_CANCELED_BY_REQUEST"
     BY_OBSERVER = "TASK_FAILED_BY_OBSERVER"
     #: 旧版 continue 耗尽重试预算的失败码；保留用于读取历史事件与恢复已提交决定。
     RETRY_EXHAUSTED = "TASK_FAILED_RETRY_EXHAUSTED"

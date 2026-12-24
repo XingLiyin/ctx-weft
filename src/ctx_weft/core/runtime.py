@@ -554,7 +554,7 @@ def _session_command(
             def stop_is_protected():
                 return skip_finalized_stop and (
                     self._is_agent_writing_task_finalized(aid) if aid else
-                    self._is_writing_task_finalized(sid))
+                    self._is_writing_task_finalized(sid, bound.get("task_id")))
 
             # A stop received during TaskFinalized belongs to this write, not a
             # future run. Do not let initialization or serialization queue it.
@@ -1490,6 +1490,29 @@ class CtxWeftRuntime:
             self._release_round(session_id)
         return True
 
+    @_session_command(load_session="required", skip_finalized_stop=True, recover_storage_first=True)
+    @runtime_command
+    async def cancel_task(self, session_id: str, task_id: str, *, reason: str = "user_cancel") -> bool:
+        """Request cancellation of one Task and its descendants, retaining their Agents.
+
+        True means accepted (possibly still stopping) or already canceled.
+        False means the Task finished, failed or is publishing finalization.
+        Query get_task() for the terminal status and finalized memory receipt.
+        """
+        if not task_id or not reason:
+            raise ValueError("task_id and reason must be non-empty")
+        tm = self._task_managers[session_id]
+        task = tm.get_task(task_id)
+        if task is None:
+            persisted = await self._read_persisted_task(session_id, task_id)
+            if persisted is None:
+                raise TaskNotFound(task_id)
+            return persisted.status == "CANCELED"
+        prepared = self._prepared_recoveries.get(session_id)
+        if prepared is not None and prepared[0] is tm:
+            await tm.restore_observe_decisions(prepared[2])
+        return bool(await tm.cancel_task_tree(task_id, reason, record_request=True))
+
     # ── Agent 级取消（Task 19）───────────────────────────────────────────────
 
     async def _read_persisted_task(self, session_id, task_id):
@@ -2377,6 +2400,11 @@ class CtxWeftRuntime:
                 sid, ExecutionRegistry()).task_guard(tid, name),
             tree_cancel_finalizer=lambda tasks, reason, sess=session: self._finalize_canceled_tasks(
                 sess, tasks, reason),
+            cancel_observe_intent=lambda task, finished_at, sess=session: self._cancel_observe_intent(
+                sess, task, finished_at),
+            start_cancel_observe=lambda task, intent, sess=session, tm=task_manager: self._relaunch_observe(
+                session=sess, task_manager=tm, task=task, agent_id=intent["agent_id"],
+                boundary=intent["boundary"], recovery_info=intent),
             confirm_task_settled=self._confirm_task_settled,
             on_session_done=_on_done,
             on_session_idle=_on_idle,
@@ -3302,6 +3330,28 @@ class CtxWeftRuntime:
         state.extra["actor_run_id"] = actor_run_id
         return state.extra
 
+    async def _cancel_observe_intent(self, session, task, finished_at):
+        from ctx_weft.core.events.provider_emitter import provider_call
+        from ctx_weft.core.loop.steps.observe import CANCEL_RECAP
+
+        agent_id = task.assigned_agent_id or task.creator_agent_id
+        if not agent_id:
+            return None
+        ctx = ProviderContext(session_id=session.id, tenant_id=session.tenant_id,
+                              task_id=task.id, agent_id=agent_id)
+        scope = MemoryAddress(session_id=session.id, task_id=task.id, agent_id=agent_id)
+        memory = self.providers.get_memory()
+        with provider_call(ctx, memory):
+            ids = await memory.load_view_ids(
+                scope, MemoryScope.TASK, ctx, end_at=finished_at,
+                kinds=[MemoryKind.CONVERSATION_TURN, MemoryKind.SUMMARY, MemoryKind.TOOL_AUDIT],
+            )
+        return {
+            "observe_id": f"cancel:{task.id}", "task_id": task.id, "agent_id": agent_id,
+            "boundary": CANCEL_RECAP, "judge_task": False, "execution_mode": "background",
+            "segment_end_at": finished_at.isoformat(), "context_record_ids": ids,
+        }
+
     async def _relaunch_observe(
         self, *, session: Session,
         task_manager: TaskManager, task: Task, agent_id: str, boundary: str,
@@ -3316,7 +3366,7 @@ class CtxWeftRuntime:
         的产物是要写回那个 agent 记忆的。同 `_SessionTaskRunner._template_of` 的口径。
         """
 
-        from ctx_weft.core.loop.steps.observe import blocks_actor_recovery
+        from ctx_weft.core.loop.steps.observe import CANCEL_RECAP, blocks_actor_recovery
         try:
             await self._ensure_assistant_memory(session)
             if task.status == "CANCELED":
@@ -3335,8 +3385,9 @@ class CtxWeftRuntime:
                     through_position=await self.event_store.committed_head(session.id),
                     request_event_id=recovery_info.get("request_event_id", ""))
                 recovery_info = {**payload, **recovery_info, "request_event_id": request.event.id}
-                recap_extra = await self._restore_observe_outputs(
-                    session.id, context_task, recovery_info, request=request)
+                if boundary != CANCEL_RECAP:
+                    recap_extra = await self._restore_observe_outputs(
+                        session.id, context_task, recovery_info, request=request)
                 recap_extra["observe_request_position"] = request.position
             recap_extra["observe_context_task"] = context_task
             lm = self._agent_lifecycle_manager

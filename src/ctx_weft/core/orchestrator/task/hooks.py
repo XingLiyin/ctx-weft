@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -135,6 +136,8 @@ class TaskManagerHooks:
     # Runtime-owned resources only; task traversal and decisions remain in TM.
     cancel_guard: "Callable[..., Any] | None" = None
     tree_cancel_finalizer: "Callable[[list[Task], str], Coroutine[Any, Any, None]] | None" = None
+    cancel_observe_intent: "Callable[[Task, datetime], Coroutine[Any, Any, dict | None]] | None" = None
+    start_cancel_observe: "Callable[[Task, dict], Coroutine[Any, Any, bool]] | None" = None
 
     # Existing control projection; used to reconcile a lost commit acknowledgement.
     read_task_state: "Callable[[str], Coroutine[Any, Any, TaskView | None]] | None" = None

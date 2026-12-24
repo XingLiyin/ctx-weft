@@ -17,8 +17,8 @@ Sub-task {{ ref }} was cancelled before completion ({{ reason }}); its partial e
 Task was cancelled before completion.
 {%- endmacro %}
 
-{% macro cancelled_task_summary(reason) -%}
-Cancelled ({{ reason }}) — no final output was produced; the partial execution above is all that ran.
+{% macro cancelled_task_summary(reason, describe_partial=true) -%}
+Cancelled ({{ reason }}) — no final output was produced{% if describe_partial %}; the partial execution above is all that ran{% endif %}.
 {%- endmacro %}
 
 {% macro threshold_subtask_cancelled(ref) -%}

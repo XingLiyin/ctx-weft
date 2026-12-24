@@ -130,7 +130,8 @@ async def find_finish_target(memory, provider_ctx, scope, task_id, *, legacy_out
 
 async def replace_finish_report(memory, provider_ctx, scope, task_id: str,
                                  tool_call_id: str, act_recap: str, task_summary: str,
-                                 outcome: str, title: str, *, final_reply: str = "", operation_id: str = "") -> None:
+                                 outcome: str, title: str, *, final_reply: str = "",
+                                 operation_id: str = "", allow_missing_recap: bool = False) -> None:
     """Atomically replace a complete legacy or tagged closure with labeled records.
 
     Preserve an existing delivered answer if the new report supplies none. Stable
@@ -160,7 +161,7 @@ async def replace_finish_report(memory, provider_ctx, scope, task_id: str,
         tool = [r for r in tagged if task_record_kind(r) == "finish"]
         recap_slot = []
     lean = bool(tool and tool[0].metadata.get("finish_policy", {}).get("capsule_state") == "lean")
-    if (not asst and not lean) or not tool:
+    if (not asst and not lean and not (allow_missing_recap and len(tagged) == 1)) or not tool:
         raise RuntimeError(f"Incomplete finish pair for task={task_id} call={tool_call_id}")
 
     first = (recap_slot or asst or tool)[0]
