@@ -33,7 +33,7 @@ from ctx_weft.providers.llm.adapters._modality import downgrade_for_text_only
 from ctx_weft.providers.llm.adapters._schema import sanitize_boolean_schemas
 from ctx_weft.providers.llm.adapters._stream_parsing import begin_parsed_attempt
 from ctx_weft.providers.llm.adapters.text_calls import unwrap_raw_arguments
-from ctx_weft.providers.llm.tokenizer import HeuristicTokenizer
+from ctx_weft.providers.llm.tokenizer import AnthropicTokenizer, HeuristicTokenizer
 from ctx_weft.providers.llm.adapters.config import AnthropicCallConfig
 
 _ANTHROPIC_API_URL = "https://api.anthropic.com"
@@ -69,7 +69,7 @@ class AnthropicAdapter(LLMClient):
     def tokenizer_for(self, model: str) -> HeuristicTokenizer:
         """按 model 惰性分桶的校准 tokenizer（_FixedModelClient 经此取绑定模型那只）。"""
         if model not in self._tokenizers:
-            self._tokenizers[model] = HeuristicTokenizer()
+            self._tokenizers[model] = AnthropicTokenizer()
         return self._tokenizers[model]
 
     @property

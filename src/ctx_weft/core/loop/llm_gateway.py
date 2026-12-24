@@ -64,7 +64,7 @@ from ctx_weft.protocols.events import EventOrigin, EventType, PersistenceUnavail
 
 if TYPE_CHECKING:
     from ctx_weft.core.assembler.context import PromptContext
-    from ctx_weft.protocols import ContentPart, LLMChunk, LLMClient, LLMRequest
+    from ctx_weft.protocols import ContentPart, LLMChunk, LLMClient, LLMRequest, LLMStreamResult
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,7 @@ PROMPT_EST_BASE_KEY = "prompt_est_base"
 # 真实基线 floor 时），若拿 floor 后的返回值回喂，ratio≈1 的假样本会把伺服系统性拖向 1——
 # floor 只应影响 max_tokens 的保守性，不应污染校准。
 PROMPT_EST_SEG_KEY = "prompt_est_seg"
+PROMPT_TOOLS_KEY = "prompt_tools_baseline"
 
 
 
@@ -344,7 +345,10 @@ def _estimate_request_tokens(request: "LLMRequest", count) -> int:
     return total
 
 
-def request_prompt_estimate(tokenizer, request: "LLMRequest", loop_guard, baseline_msg_count: "int | None") -> int:
+def request_prompt_estimate(
+    tokenizer, request: "LLMRequest", loop_guard, baseline_msg_count: int | None,
+    *, previous_response: LLMStreamResult | None = None,
+) -> int:
     """算本请求真实 prompt token 的最佳估算，由 gateway 挂到 request。
 
     - **增量**（``baseline_msg_count`` 非 None 且有真实基线 ``context_tokens>0``）：
@@ -359,10 +363,11 @@ def request_prompt_estimate(tokenizer, request: "LLMRequest", loop_guard, baseli
     - **首次 / 一次性**（无循环内基线）：``max(整份估算, context_tokens)``——整份估算打底，
       并不低于上一步真实测量值（更保守，永不 400；上步后若发生压缩，偏大只是少给输出）。
 
-    估算全经 ``tokenizer.count``（已校准值）；不再有 raw/factor 概念——伺服校准下沉到
+    增量消息交给 ``tokenizer.count_continuation``，文本估算使用 ``tokenizer.count``（已校准值）。
+    校准下沉到
     adapter 的 ``LLMClient.tokenizer`` 内部（见 providers.llm.tokenizer.HeuristicTokenizer）。
     metadata 记两个瞬态键：:data:`PROMPT_EST_BASE_KEY`（估算基线）与 :data:`PROMPT_EST_SEG_KEY`
-    （本次估算段，未经 floor 的 tokenizer.count 直接产出），供 usage 到达后 act 回喂
+    （本次估算段，未经 floor 的 tokenizer 直接产出），供 usage 到达后 act 回喂
     ``tokenizer.observe`` 用——整份路径的返回值可能被 ``max(full, ctx_tokens)`` floor 成上一轮
     的真实值（正是本函数存在的校准动机场景：启发式低估、被真实基线兜住），若回喂用 floor 后
     的返回值会产出 ratio≈1 的假样本、把伺服系统性拖向 1；估算段是 floor 前的值，不受污染。
@@ -372,9 +377,7 @@ def request_prompt_estimate(tokenizer, request: "LLMRequest", loop_guard, baseli
     ctx_tokens = getattr(loop_guard, "context_tokens", 0) if loop_guard is not None else 0
 
     def _track_tools() -> int:
-        """指纹变化时返回 schema 差值（新 − 上次），并推进 guard 记录；不变返回 0。
-        首次（旧签名为空）只记录不加值（真实基线已含当时的面）。guard 字段经
-        getattr 读写——SimpleNamespace 测试替身与旧持久化快照都兼容。"""
+        """Stage the tool baseline on the request until the model reports usage."""
         if loop_guard is None:
             return 0
         sig = tools_signature(request.tools)
@@ -385,18 +388,16 @@ def request_prompt_estimate(tokenizer, request: "LLMRequest", loop_guard, baseli
         delta = 0
         if last_sig:
             delta = new_est - getattr(loop_guard, "last_tools_est", 0)
-        try:
-            loop_guard.last_tools_signature = sig
-            loop_guard.last_tools_est = new_est
-        except Exception:  # pragma: no cover —— 只读替身（防御，不影响估算本身）
-            pass
+        request.metadata[PROMPT_TOOLS_KEY] = (sig, new_est)
         return delta
 
     if baseline_msg_count is not None and ctx_tokens > 0:
-        delta = sum(
-            _estimate_message_tokens(m, tokenizer.count)
-            for m in request.messages[baseline_msg_count:]
-        )
+        if previous_response is None:
+            raise ValueError("An incremental estimate requires previous_response")
+        if (not 0 <= baseline_msg_count < len(request.messages)
+                or request.messages[baseline_msg_count].role != "assistant"):
+            raise ValueError("The first message after the baseline must be the assistant response")
+        delta = tokenizer.count_continuation(previous_response, request.messages[baseline_msg_count + 1:])
         delta += _track_tools()
         request.metadata[PROMPT_EST_BASE_KEY] = ctx_tokens
         request.metadata[PROMPT_EST_SEG_KEY] = delta
@@ -596,7 +597,8 @@ def select_request_tool_refs(inputs, ctx, state, *, visible=None):
 
 async def build_llm_request(ctx, state, inputs: PromptContext, *,
                             appended_messages: Sequence[LLMMessage] = (),
-                            baseline_msg_count: int | None = None, turn: int = 0) -> LLMRequest:
+                            baseline_msg_count: int | None = None, turn: int = 0,
+                            previous_response: LLMStreamResult | None = None) -> LLMRequest:
     """Compile/reuse the fixed base and build this round's actual request.
 
     Continuations remain live LLMMessage objects, including provider reasoning
@@ -632,7 +634,8 @@ async def build_llm_request(ctx, state, inputs: PromptContext, *,
     request.prompt_token_estimate = request_prompt_estimate(
         ctx.llm.tokenizer, request,
         getattr(state.agent, "loop_guard", None) if inputs.purpose == "act" else None,
-        baseline_msg_count if inputs.purpose == "act" else None)
+        baseline_msg_count if inputs.purpose == "act" else None,
+        previous_response=previous_response)
     return request
 
 

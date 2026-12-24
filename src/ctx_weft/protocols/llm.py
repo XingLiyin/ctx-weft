@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import math
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -468,6 +468,17 @@ class Tokenizer(Protocol):
     """
 
     def count(self, text: str) -> int: ...
+
+    def count_continuation(
+        self, response: LLMStreamResult, appended_messages: Sequence[LLMMessage],
+    ) -> int:
+        """Estimate the incremental input as this client will send it.
+
+        The response represents the assistant message once. Appended messages
+        contain only subsequent user and tool messages, in order. Exclude the
+        previous prompt and tool schemas.
+        """
+        ...
 
     def observe(self, estimated: int, actual: int) -> None: ...
 

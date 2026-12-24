@@ -22,7 +22,7 @@ from ctx_weft.core.loop.llm_gateway import (
     request_prompt_estimate,
 )
 from ctx_weft.core.utils.estimate import dynamic_max_tokens, estimate_tokens
-from ctx_weft.protocols import LLMMessage, LLMRequest
+from ctx_weft.protocols import LLMMessage, LLMRequest, LLMStreamResult, ToolCall
 from ctx_weft.protocols import OutputPolicy
 from ctx_weft.protocols.content import ImagePart, TextPart
 from ctx_weft.providers.llm import ModelCapabilities, ModelLimits
@@ -93,18 +93,18 @@ def test_estimate_first_call_floors_at_context_tokens():
 
 
 def test_estimate_incremental_baseline_plus_delta():
-    # 循环 2+：真实基线 + 仅新增尾段（本轮 tool result）；基线前的历史不重估
+    # The previous prompt excludes the new assistant reply and tool result.
+    response = LLMStreamResult(tool_calls=(ToolCall(id="t1", name="read", arguments={}),))
     req = _req(
         messages=[
             LLMMessage(role="user", content="old" * 10_000),  # 基线内，不计
             LLMMessage(role="assistant", content="prev"),  # 基线内，不计
+            LLMMessage("assistant", "", tool_calls=[{"id": "t1", "name": "read", "arguments": {}}]),
             LLMMessage(role="tool", content="R" * 4000, tool_call_id="t1"),  # 新增，计
         ]
     )
-    est = request_prompt_estimate(_tok(), req, _guard(context_tokens=50_000), 2)
-    # 50_000（真实基线）+ 每条消息估算：framing(4) + ceil(0.6*4000)=2400（连续 R 串按高熵费率）；
-    # 历史大 user 不被重估
-    assert est == 50_000 + 4 + 2400
+    est = request_prompt_estimate(_tok(), req, _guard(context_tokens=50_000), 2, previous_response=response)
+    assert est == 50_000 + _estimate_message_tokens(req.messages[2], estimate_tokens) + 4 + 2400
 
 
 def test_estimate_incremental_falls_back_without_real_baseline():
@@ -128,16 +128,18 @@ def test_estimate_includes_tool_result_messages():
 
 def test_estimate_incremental_delta_calibrated():
     # tokenizer 学到 2x → 增量段 ×2、真实基线不乘
+    response = LLMStreamResult(tool_calls=(ToolCall(id="t1", name="read", arguments={}),))
     req = _req(
         messages=[
             LLMMessage(role="user", content="old"),
             LLMMessage(role="assistant", content="prev"),
+            LLMMessage("assistant", "", tool_calls=[{"id": "t1", "name": "read", "arguments": {}}]),
             LLMMessage(role="tool", content="R" * 4000, tool_call_id="t1"),
         ]
     )
-    est = request_prompt_estimate(_tok((1000, 2000)), req, _guard(context_tokens=50_000), 2)
-    # delta = framing(4，常数不乘) + count("R"*4000)=4800（2400×2） = 4804
-    assert est == 50_000 + 4 + 4800
+    tokenizer = _tok((1000, 2000))
+    est = request_prompt_estimate(tokenizer, req, _guard(context_tokens=50_000), 2, previous_response=response)
+    assert est == 50_000 + _estimate_message_tokens(req.messages[2], tokenizer.count) + 4 + 4800
     assert req.metadata[PROMPT_EST_BASE_KEY] == 50_000
 
 

@@ -109,9 +109,10 @@ class _CrossThenSettleMock(MockLLMAdapter):
     「续跑那次请求里能看到压缩摘要」这条断言消费。
     """
 
-    def __init__(self, *args, inflate_on=frozenset({2}), **kwargs) -> None:
+    def __init__(self, *args, inflate_on=frozenset({2}), inflated_tokens=_INFLATED, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._inflate_on = frozenset(inflate_on)
+        self._inflated_tokens = inflated_tokens
         self._calls = 0
         self.seen: list[str] = []
         #: 每次请求的消息骨架 [(role, 发起的 tool_call id 集合, 回应的 tool_call_id)]——
@@ -139,9 +140,9 @@ class _CrossThenSettleMock(MockLLMAdapter):
             if inflate and chunk.kind == "usage" and chunk.usage is not None:
                 u = chunk.usage
                 u = _dc.replace(
-                    u, prompt_tokens=_INFLATED,
-                    total_tokens=_INFLATED + u.completion_tokens,
-                    input_tokens=max(0, _INFLATED - u.cache_read_tokens - u.cache_write_tokens))
+                    u, prompt_tokens=self._inflated_tokens,
+                    total_tokens=self._inflated_tokens + u.completion_tokens,
+                    input_tokens=max(0, self._inflated_tokens - u.cache_read_tokens - u.cache_write_tokens))
                 chunk = _dc.replace(chunk, usage=u)
             yield chunk
 
@@ -158,7 +159,7 @@ def _working_then_done() -> list[MockResponse]:
 
 
 def _wire(monkeypatch, *, digest=_DIGEST, responses=None, inflate_on=frozenset({2}),
-          **loop_kwargs):
+          inflated_tokens=_INFLATED, **loop_kwargs):
     """装好一个 runtime：摘要打桩免真实 LLM、注册 noop 工具与 in-memory provider。"""
     if digest is not None:
         async def _fake_summ(state, ctx, *, scope="task"):
@@ -174,7 +175,7 @@ def _wire(monkeypatch, *, digest=_DIGEST, responses=None, inflate_on=frozenset({
     # 以 max_turns / context_limit 结束的段照旧被 `execute` 那道强制覆盖压成 continue，重试
     # 路径一个字没变。
     llm = _CrossThenSettleMock(responses=responses or _working_then_done(),
-                               inflate_on=inflate_on, observer_verdict="success",
+                               inflate_on=inflate_on, inflated_tokens=inflated_tokens, observer_verdict="success",
                                context_limit=_CTX_LIMIT, output_reserve=0)
     runtime = make_runtime(llm=llm, agent_provider=resolver)
     runtime.providers.register_memory(InMemoryMemoryProvider())
@@ -295,14 +296,49 @@ async def test_initial_overbudget_history_is_compacted_before_first_actor_call(m
     first_actor = next(i for i, (t, _) in enumerate(seen) if t == EventType.ACT_TURN_STARTED)
     assert compact_finished < first_actor
     rebuilt = _types(seen, EventType.CONTEXT_TOKENS_ESTIMATED)
-    assert len(rebuilt) == 1
-    assert rebuilt[0]["estimated_tokens"] < (
+    # Each Prepare emits its own estimate: one before and one after Compact.
+    assert len(rebuilt) == 2
+    assert rebuilt[0]["estimated_tokens"] == started[0]["token_estimate"]
+    assert rebuilt[1]["estimated_tokens"] < (
         state.resolved_model.effective_input_limit * state.agent.loop_config.compact_token_ratio)
     assert llm._calls == 1
     assert raw_marker not in llm.seen[0]
     assert _USER_PROMPT in llm.seen[0] and _REMAINING_MARK in llm.seen[0]
     assert state.extra.get(CONTEXT_RECOVERY_COUNT_KEY, 0) == 0
     assert state.task.status == "FINISHED" and state.task.retry_count == 0
+
+
+@pytest.mark.asyncio
+async def test_tool_batch_crosses_limit_before_next_request(monkeypatch):
+    from ctx_weft.protocols import CapabilityEvent
+
+    responses = _working_then_done()
+    responses[1].tool_calls.append(ToolCall(id="tc_extra", name=_NOOP_NAME, arguments={}))
+    # Each result fits alone. The two together cross the limit on turn two.
+    runtime, llm, seen = _wire(monkeypatch, responses=responses, inflated_tokens=2100)
+    results = []
+
+    async def output(self):
+        results.append(len(results))
+        yield CapabilityEvent(kind="result", payload={"content": "x" * 1100})
+
+    monkeypatch.setattr(_NoopToolProvider, "_handle", output)
+    await initialize_all(runtime)
+    _, state = await runtime.run_single_task(template_id="agent:tpl_recover", user_prompt=_USER_PROMPT)
+
+    assert results == [0, 1, 2]
+    assert llm._calls == 3
+    assert _steps(seen) == ["prepare", "act", "prepare", "compact", "prepare", "act", "observe", "finalize"]
+    threshold = state.resolved_model.effective_input_limit * state.agent.loop_config.context_limit_stop_ratio
+    assert state.transcript[1].usage.prompt_tokens < threshold
+    started, = _types(seen, EventType.MEMORY_COMPACT_STARTED)
+    assert started["token_estimate"] >= threshold
+    assert _REMAINING_MARK in llm.seen[2]
+    tool_ids = [call_id for role, _, call_id in llm.shapes[2] if role == "tool"]
+    assert len(tool_ids) == 2
+    calls, = [ids for role, ids, _ in llm.shapes[2] if role == "assistant" and ids]
+    assert set(tool_ids) == calls
+    assert state.task.retry_count == 0
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ from ctx_weft.core.capabilities.cache import CapabilityCache
 from ctx_weft.core.loop.driver import LoopState
 from ctx_weft.core.loop.llm_gateway import build_llm_request, stream_llm_resilient
 from ctx_weft.core.loop.llm_stream import ensure_collected_stream
-from ctx_weft.protocols import LLMChunk, LLMMessage, LLMUsage, ProviderContext
+from ctx_weft.protocols import LLMChunk, LLMMessage, LLMStreamResult, LLMUsage, ProviderContext, ToolCall
 from ctx_weft.protocols.capability import ToolCapability
 from ctx_weft.protocols.events import EventOrigin, EventType
 from ctx_weft.providers.llm.tokenizer import HeuristicTokenizer
@@ -57,9 +57,18 @@ async def test_untrimmed_estimate_is_reused_when_it_fits_the_sending_budget():
             provider_state={"signature": "live signature"},
             tool_calls=[{"id": "call", "name": "read", "input": {}}])
         suffix = [assistant, LLMMessage(role="tool", content="result", tool_call_id="call")]
+        response = LLMStreamResult(
+            text=assistant.content, reasoning=assistant.reasoning_content,
+            provider_state=assistant.provider_state,
+            tool_calls=(ToolCall(id="call", name="read", arguments={}),),
+        )
         state.agent.loop_guard.context_tokens = 1234
+        with pytest.raises(ValueError, match="previous_response"):
+            await build_llm_request(
+                ctx, state, inputs, appended_messages=suffix, baseline_msg_count=len(first.messages), turn=2)
         second = await build_llm_request(
-            ctx, state, inputs, appended_messages=suffix, baseline_msg_count=len(first.messages), turn=2)
+            ctx, state, inputs, appended_messages=suffix, baseline_msg_count=len(first.messages),
+            previous_response=response, turn=2)
         # The complete estimate already fits; sending and later rounds need
         # no additional compilation.
         assert render.call_count == 1
@@ -69,7 +78,7 @@ async def test_untrimmed_estimate_is_reused_when_it_fits_the_sending_budget():
     assert second.messages[-2].provider_state == {"signature": "live signature"}
     assert first.messages == budget.messages
     assert second.messages[:-2] == budget.messages
-    assert second.prompt_token_estimate > 1234
+    assert second.prompt_token_estimate == 1234 + ctx.llm.tokenizer.count_continuation(response, suffix[1:])
     assert second.metadata["prompt_est_base"] == 1234
     assert inputs.appended_messages == [] and inputs.tools is None
     assert "_compiled_base" not in asdict(inputs)

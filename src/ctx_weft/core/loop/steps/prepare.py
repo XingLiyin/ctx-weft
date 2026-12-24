@@ -102,7 +102,8 @@ class PrepareStep(Step):
             inputs, template=template, token_counter=request.token_counter,
             reuse=True, trim=False)
         token_estimate = max(
-            token_estimate, estimate_assembled_tokens(prompt, ctx.llm.tokenizer.count))
+            token_estimate, estimate_assembled_tokens(prompt, ctx.llm.tokenizer.count),
+            options.get("estimated_input_tokens", 0))
 
         # ── 5. Normal preparation can route to compact; post-compact preparation only rebuilds. ──
         compact = not after_compact and await self._should_compact(state, ctx, token_estimate)

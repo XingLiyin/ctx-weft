@@ -35,6 +35,7 @@ from ctx_weft.core.loop.driver import (
 from ctx_weft.core.loop.llm_gateway import (
     PROMPT_EST_BASE_KEY,
     PROMPT_EST_SEG_KEY,
+    PROMPT_TOOLS_KEY,
     build_llm_request,
     llm_request_id,
     resolve_llm_identity,
@@ -47,6 +48,8 @@ from ctx_weft.core.utils.clock import now_utc
 from ctx_weft.core.utils.ids import MintedCall, generate_id, mint_turn_call_ids
 from ctx_weft.protocols import (
     LLMMessage,
+    LLMRequest,
+    LLMStreamResult,
     LLMUsage,
     MemoryAddress,
     MemoryEvent,
@@ -116,12 +119,13 @@ class ActStep(Step):
         # 运行时态势 guidance（任务树/已完成子任务/收尾提醒）已随装配管线注入
         # （PrepareStep → GuidanceSource → composer 末条 user 尾部），此处不再修饰。
         appended_messages: list[LLMMessage] = []
-        # 动态 max_tokens 的增量基线：上一轮实际发送的 message 条数（= 本轮 usage 对应的真实
-        # prompt 基线）。None=本轮无循环内真实基线（首轮）→ request_prompt_estimate 走整份估算。
-        baseline_msg_count: int | None = None
+        # The continuation is budgeted once, after the whole tool batch.
+        next_request: LLMRequest | None = None
 
         pending = getattr(state, "pending_act_turn", None)
         while pending is not None or turns_used < max_turns:
+            projected_tokens = 0
+            turn: _LLMTurnOutput | None = None
             if pending is not None:
                 await _interrupt_checkpoint(state, ctx)
                 turn_record = pending.record
@@ -137,14 +141,11 @@ class ActStep(Step):
                     state, EventType.ACT_TURN_STARTED, payload={"turn": turn_num}))
 
                 # 1) 单轮 LLM：流式累积文本 / reasoning / tool_calls / usage（软打断在内部 park）
-                turn = await _run_llm_turn(state, ctx, inputs, appended_messages, turn_num, baseline_msg_count)
+                turn = await _run_llm_turn(
+                    state, ctx, inputs, appended_messages, turn_num, request=next_request)
 
                 # 2) token 记账 + context_limit 判定
                 context_limit_hit = await _account_tokens(state, ctx, turn.usage)
-                # 仅当本轮真实刷新了 context_tokens（usage>0）才前移基线；否则保持旧值/None，
-                # 让下一轮退回整份估算（更保守），避免基线与陈旧 context_tokens 错配。
-                if (turn.usage.prompt_tokens or 0) > 0:
-                    baseline_msg_count = len(turn.messages_sent)
 
                 # 3) assistant 回合落 memory + 接回 message 历史 + 记 transcript
                 persisted_turn = turn.persisted_turn
@@ -209,6 +210,19 @@ class ActStep(Step):
                 appended_messages.append(LLMMessage(
                     role="tool", content=tr["result"], tool_call_id=tr["tool_call_id"],
                     memory_id=tr.get("memory_id")))
+            # Build only a continuation that could actually run. A pending turn
+            # has already crossed a compact boundary, so its old baseline is stale.
+            if (not context_limit_hit and turns_used < max_turns
+                    and not (state.task.switch_requested or state.task.suspend_requested
+                             or state.task.actor_done)):
+                baseline = turn if turn is not None and (turn.usage.prompt_tokens or 0) > 0 else None
+                next_request = await build_llm_request(
+                    ctx, state, inputs, appended_messages=appended_messages, turn=turn_num + 1,
+                    baseline_msg_count=len(baseline.messages_sent) if baseline is not None else None,
+                    previous_response=baseline.response if baseline is not None else None,
+                )
+                projected_tokens = next_request.prompt_token_estimate or 0
+                context_limit_hit = _context_limit_reached(state, projected_tokens)
             state.pending_act_turn = None
             pending = None
             turn_record.tool_results = tool_results
@@ -235,10 +249,10 @@ class ActStep(Step):
             if context_limit_hit:
                 exit_reason = "context_limit"
                 logger.warning(
-                    "ActStep context_limit_hit: prompt_tokens=%d >= %.2f * eff(limit=%d) "
-                    "for agent %s", turn_record.usage.prompt_tokens,
+                    "ActStep context_limit_hit: input_tokens=%d >= %.2f * eff(limit=%d) "
+                    "for agent %s", projected_tokens or turn_record.usage.prompt_tokens,
                     getattr(agent.loop_config, "context_limit_stop_ratio", 0.8),
-                    state.resolved_model.context_limit, agent.id)
+                    state.resolved_model.effective_input_limit, agent.id)
                 break
 
         else:
@@ -268,12 +282,17 @@ class ActStep(Step):
         # Delegation parks first; recover context through Prepare, otherwise review.
         if state.task.suspend_requested:
             next_step = "suspend"
+            options = {}
         elif exit_reason == "context_limit" and _can_recover_context(state):
             state.extra[CONTEXT_RECOVERY_COUNT_KEY] = (
                 state.extra.get(CONTEXT_RECOVERY_COUNT_KEY, 0) + 1)
             next_step = "prepare"
+            options = {"estimated_input_tokens": projected_tokens} if projected_tokens else {}
         else:
             next_step = "observe"
+            options = {"boundary": exit_reason, "judge_task": True}
+            if reply_anchor:
+                options["reply_anchor"] = reply_anchor
 
         # ── task.outputs：收尾时合成最终交付物（spec 2026-07-01 反转契约）──
         # Persist an actual final reply; limit and delegation boundaries are not deliverables.
@@ -282,9 +301,7 @@ class ActStep(Step):
 
         return StepOutcome(
             next_step=next_step,
-            next_step_options=({"boundary": exit_reason, "judge_task": True,
-                                **({"reply_anchor": reply_anchor} if reply_anchor else {})}
-                               if next_step == "observe" else {}),
+            next_step_options=options,
             state_patch={
                 "transcript": transcript,
                 "act_exit_reason": exit_reason,
@@ -381,6 +398,7 @@ class _LLMTurnOutput:
     reasoning: str
     tool_calls: list[ToolCall]
     usage: LLMUsage
+    response: LLMStreamResult
     # 摄入锚（预铸的 assistant 记录 id，ingest 按 MemoryEvent.id 采纳）与铸造伴随。
     # tool_calls 内的 id 已是内部标识；minted 保留原始 wire id / ordinal 供落库伴随字段。
     anchor: str = ""
@@ -394,7 +412,7 @@ class _LLMTurnOutput:
 
 async def _run_llm_turn(
     state: LoopState, ctx: LoopContext, inputs: PromptContext, appended_messages: list[LLMMessage],
-    turn_num: int, baseline_msg_count: int | None = None,
+    turn_num: int, *, request: LLMRequest | None = None,
 ) -> _LLMTurnOutput:
     """发请求事件 → 流式累积 token/reasoning/tool_calls/usage → 处理软打断 → 发 RESPONSE_FINISHED。
 
@@ -404,9 +422,8 @@ async def _run_llm_turn(
     agent = state.agent
     model, llm_account = resolve_llm_identity(state)
 
-    llm_request = await build_llm_request(
-        ctx, state, inputs, appended_messages=appended_messages,
-        baseline_msg_count=baseline_msg_count, turn=turn_num)
+    llm_request = request or await build_llm_request(
+        ctx, state, inputs, appended_messages=appended_messages, turn=turn_num)
     # Provider calls during compilation can advance the run sequence.
     req_id = llm_request_id(state)
     # turn：LLM_REQUEST_STARTED / LLM_PROMPT_SENT 现由 gateway 发射，但 turn_num 是本函数的局部
@@ -483,11 +500,14 @@ async def _run_llm_turn(
         tool_calls = [m.call for m in minted]
 
     # token 自校准回喂：真实 usage 与发送前估算段作比（基线不参与），喂给该模型 tokenizer。
-    # 估算段取 PROMPT_EST_SEG_KEY（tokenizer.count 直接产出）而非
+    # 估算段取 PROMPT_EST_SEG_KEY（tokenizer 直接产出）而非
     # prompt_token_estimate − base——整份路径上返回值可能被 max(full, ctx_tokens) floor 成
     # 上一轮真实值，拿 floor 后的值回喂会产出 ratio≈1 的假样本，把伺服系统性拖向 1。
     base = llm_request.metadata.get(PROMPT_EST_BASE_KEY)
     est_seg = llm_request.metadata.get(PROMPT_EST_SEG_KEY)
+    tools_baseline = llm_request.metadata.get(PROMPT_TOOLS_KEY)
+    if (usage.prompt_tokens or 0) > 0 and tools_baseline is not None:
+        agent.loop_guard.last_tools_signature, agent.loop_guard.last_tools_est = tools_baseline
     if (usage.prompt_tokens or 0) > 0 and est_seg is not None and base is not None:
         ctx.llm.tokenizer.observe(est_seg, usage.prompt_tokens - base)
         # spec: tool-schema-budget——偏差留痕（SHALL）：工具面分项（指纹/估算）与实测同现，
@@ -525,6 +545,7 @@ async def _run_llm_turn(
 
     return _LLMTurnOutput(
         text=text, reasoning=reasoning, tool_calls=tool_calls, usage=usage,
+        response=dataclasses.replace(result, tool_calls=tuple(tool_calls)),
         response_event_id=finished.id,
         anchor=anchor, minted=minted, provider_state=result.provider_state,
         messages_sent=llm_request.messages, memory_timestamp=finished.timestamp,
@@ -592,13 +613,13 @@ async def _account_tokens(state: LoopState, ctx: LoopContext, usage: LLMUsage) -
     # Accumulate actual usage for reporting; sessions have no token spending limit.
     state.session.token_used += (usage.prompt_tokens or 0) + (usage.completion_tokens or 0)
 
+    return _context_limit_reached(state, usage.prompt_tokens or 0)
+
+
+def _context_limit_reached(state: LoopState, tokens: int) -> bool:
     eff = state.resolved_model.effective_input_limit
-    ratio = getattr(agent.loop_config, "context_limit_stop_ratio", 0.8)
-    return (
-        eff > 0
-        and (usage.prompt_tokens or 0) > 0
-        and usage.prompt_tokens >= int(eff * ratio)
-    )
+    ratio = getattr(state.agent.loop_config, "context_limit_stop_ratio", 0.8)
+    return eff > 0 and tokens > 0 and tokens >= int(eff * ratio)
 
 
 @dataclasses.dataclass

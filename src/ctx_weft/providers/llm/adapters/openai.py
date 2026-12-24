@@ -31,7 +31,7 @@ from ctx_weft.providers.llm.adapters._errors import (
 )
 from ctx_weft.providers.llm.adapters._modality import downgrade_for_text_only
 from ctx_weft.providers.llm.adapters._openai_chat import _map_tools, _serialize_messages
-from ctx_weft.providers.llm.tokenizer import HeuristicTokenizer
+from ctx_weft.providers.llm.tokenizer import HeuristicTokenizer, OpenAITokenizer
 
 
 def _sdk_base_url(base_url: str) -> str:
@@ -104,7 +104,7 @@ class OpenAIAdapter:
 
     def tokenizer_for(self, model: str) -> HeuristicTokenizer:
         if model not in self._tokenizers:
-            self._tokenizers[model] = HeuristicTokenizer()
+            self._tokenizers[model] = OpenAITokenizer()
         return self._tokenizers[model]
 
     @property
